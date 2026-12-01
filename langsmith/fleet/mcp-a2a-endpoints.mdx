@@ -1,0 +1,192 @@
+---
+title: 通过 MCP 和 A2A 调用 Fleet agents
+sidebarTitle: Call over MCP and A2A
+description: 通过 Fleet agent 的 MCP 和 A2A 端点，将 Claude Code、Cursor 等 MCP 客户端，或其他 A2A 客户端和 agents 连接到该 agent。
+---
+
+每个 Fleet agent 都会提供自己的 [Model Context Protocol](https://modelcontextprotocol.io/introduction)（MCP）端点和 [Agent2Agent](https://a2a-protocol.org/latest/)（A2A）端点。Claude Code、Cursor 等 MCP 客户端，以及其他 agents 等 A2A 客户端，可以将任务交给该 agent、继续对话，并回答其审批和登录提示，而无需直接调用 [Fleet API](/langsmith/fleet/code)。
+
+借助这些端点，其他客户端可以调用你的 agent。[远程 MCP servers](/langsmith/fleet/remote-mcp-servers) 则方向相反：它们将 MCP server 中的 tools 添加到你的 agent。一个 agent 可以同时使用两者。
+
+## 准备工作
+
+两个端点的身份验证方式相同：
+
+- **Agent ID**：打开 agent，在侧边栏中展开 **Advanced settings**，然后在 **Developer** 下点击 **View code snippets**。更多信息请参阅[获取 agent ID 和 URL](/langsmith/fleet/code#1-get-the-agent-id-and-url)。
+- **凭证**：创建一个[个人访问令牌（PAT）](/langsmith/create-account-api-key)，并在 `X-Api-Key` header 中发送。在已配置 Fleet external OIDC 的自托管实例上，你也可以改为以 `Authorization: Bearer <token>` 发送来自身份提供方的 access token。
+- **工作区 ID**：复制拥有该 agent 的工作区 ID，并在 `X-Tenant-Id` header 中发送。API key 无法查询工作区 ID，因此请从 LangSmith UI 中复制。
+- **权限**：发送任务需要 `fleet-agents:invoke` [权限](/langsmith/fleet/access-and-oversight)以及该 agent 的运行访问权限。对于你无法运行的 agent，请求会返回 `404`。
+
+运行会使用调用者自己连接的账号，与在 Fleet UI 中启动的运行相同。通过 MCP 或 A2A 启动的 thread 会像任何其他 thread 一样出现在 Fleet UI 中。
+
+本页示例使用美国 API URL `https://api.smith.langchain.com`。如需使用其他区域，请使用[区域](/langsmith/cloud#regions)中该区域的 API URL。在自托管实例上，请使用 `https://<your-langsmith-domain>/api`，因此 MCP 端点为 `https://<your-langsmith-domain>/api/v1/fleet/agents/<AGENT_ID>/mcp`。
+
+<Note>
+在自托管 LangSmith 上，MCP 和 A2A 端点需要 Helm chart 0.18.0 或更高版本（LangSmith `0.18.2026112100`），并已[启用 Fleet](/langsmith/enable-self-hosted-fleet)。
+</Note>
+
+<Warning>
+MCP 或 A2A 客户端会将 PAT 存储在自己的配置中。任何能读取该配置的人都可以以你的身份运行你的 agents。在客户端支持的情况下，请将密钥保存在环境变量中。
+</Warning>
+
+## 通过 MCP 连接
+
+MCP 端点是 agent 的 Fleet API URL 上的 `POST` 路由：
+
+```text
+https://api.smith.langchain.com/v1/fleet/agents/<AGENT_ID>/mcp
+```
+
+### 将 agent 添加到 Claude Code
+
+将该端点注册为 HTTP MCP server：
+
+```bash
+claude mcp add --transport http inbox-triage \
+  https://api.smith.langchain.com/v1/fleet/agents/<AGENT_ID>/mcp \
+  --header "X-Api-Key: $LANGSMITH_API_KEY" \
+  --header "X-Tenant-Id: <WORKSPACE_ID>"
+```
+
+server 连接后，Claude Code 会列出该 agent 的 tools。
+
+### 将 agent 添加到其他 MCP 客户端
+
+读取 `mcpServers` 配置的客户端（例如 Cursor 的 `mcp.json`）可以直接使用该端点和 headers：
+
+```json
+{
+  "mcpServers": {
+    "inbox-triage": {
+      "url": "https://api.smith.langchain.com/v1/fleet/agents/<AGENT_ID>/mcp",
+      "headers": {
+        "X-Api-Key": "<LANGSMITH_API_KEY>",
+        "X-Tenant-Id": "<WORKSPACE_ID>"
+      }
+    }
+  }
+}
+```
+
+该端点仅接受 API key headers。不支持使用 OAuth 登录的 MCP 客户端。
+
+### 了解 MCP tools
+
+server 会使用 agent 的名称和描述来介绍自己，因此客户端的模型知道何时应将任务委派给它。它暴露四个 tools：
+
+| Tool | 作用 |
+| --- | --- |
+| `send_message` | 发送任务或消息，并等待回复。省略 `thread_id` 可开始新对话，或传入先前结果中的 `thread_id` 以继续该对话。 |
+| `respond_to_interrupt` | 使用用户的决策响应待处理的 interrupt。 |
+| `get_thread` | 在不启动运行的情况下读取 thread：最新回复、`running` 状态或待处理的 interrupts。 |
+| `cancel_run` | 停止 thread 的活动运行。 |
+
+每个 tool 都会以文本和结构化结果的形式返回回复，结构化结果包含 `thread_id`、`run_id`、`status`、`reply` 和 `interrupts`。`status` 可以是 `completed`、`running`、`interrupted` 或 `error`。
+
+### 处理长时间运行
+
+tool 调用最多等待 5 分钟，并会在 agent 工作期间发送进度通知。如果超过该时间后运行仍在继续，结果会带有 `status: running`，且运行会继续进行。运行完成后，调用 `get_thread` 读取回复。
+
+断开客户端不会停止运行。要停止运行，请调用 `cancel_run`。
+
+### 响应 interrupts
+
+当 agent 暂停以等待决策时，结果会带有 `status: interrupted`，并在 `interrupts` 中列出待处理的提示。决策应由用户做出，而不是由调用方模型做出。
+
+- **Tool 审批与问题**：每个 interrupt 都会列出其 `requests`，其中每一项都有一个 `index` 和自己的 `allowed_decisions`：对 tool 调用执行 `approve` 或 `reject`，或对问题执行 `respond`。向 `respond_to_interrupt` 传入 `decisions`，每个 index 对应一个条目，例如 `[{"index": 0, "decision": "respond", "message": "Urgent"}, {"index": 1, "decision": "approve"}]`。当 interrupt 的 `allowed_decisions` 中只出现一个决策时，你可以改为传入单个 `decision`。
+- **登录**：interrupt 会携带 `sign_ins`，其中每一项都有一个 `auth_url`。将用户引导到该 URL，然后调用 `respond_to_interrupt` 并传入 `decision: "continue"`，或传入 `skip` 以在不登录的情况下继续。
+
+你无法通过 MCP 编辑 tool 调用的参数。要编辑这些参数，请在 Fleet UI 中打开该 thread。
+
+### MCP 限制
+
+- **消息大小**：消息上限为 32 KiB。
+- **每个 thread 只能有一个运行**：一个 thread 一次只运行一个请求。对处于 `running` 状态的 thread 再次调用 `send_message` 会失败，直到该运行完成或被取消。
+- **传输方式**：server 使用无状态的 Streamable HTTP。它仅接受 `POST`，不保留会话，也不会向客户端发送请求。
+
+## 通过 A2A 连接
+
+A2A 端点通过 JSON-RPC 使用 A2A v1.0。agent card 位于 agent URL 下的常规路径，因此 A2A 客户端可以将 agent URL 用作其 base URL：
+
+```text
+GET  https://api.smith.langchain.com/v1/fleet/agents/<AGENT_ID>/.well-known/agent-card.json
+POST https://api.smith.langchain.com/v1/fleet/agents/<AGENT_ID>/a2a
+```
+
+读取 agent card 需要 `fleet-agents:read` 或 `fleet-agents:invoke` 权限，以及该 agent 的读取访问权限。
+
+### 发送消息
+
+每次请求都发送 `A2A-Version: 1.0`，以获得 v1.0 的响应结构。如果不带该 header，端点会返回 v0.3 响应格式，该格式与本页中的 task 结构不同。同时发送 `Accept: application/json`；对于 `SendStreamingMessage`，则发送 `Accept: text/event-stream`：
+
+```bash
+curl https://api.smith.langchain.com/v1/fleet/agents/<AGENT_ID>/a2a \
+  -H "X-Api-Key: $LANGSMITH_API_KEY" \
+  -H "X-Tenant-Id: <WORKSPACE_ID>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json" \
+  -H "A2A-Version: 1.0" \
+  -d '{"jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+       "params": {"message": {"messageId": "<UUID>", "role": "ROLE_USER",
+                              "parts": [{"text": "Triage my inbox"}]}}}'
+```
+
+### 支持的 A2A 方法
+
+| 方法 | 作用 |
+| --- | --- |
+| `SendMessage` | 发送消息并等待运行完成。返回一个 task，其中包含 `status`、`artifacts`（回复）和 `history`。 |
+| `SendStreamingMessage` | 发送消息并流式传输 server-sent events：首先是 task，然后是随着回复内容写入而更新的状态，最后是最终状态。 |
+| `GetTask` | 按 `id` 读取 task。 |
+| `ListTasks` | 列出该 agent 的 tasks，可按 `contextId`、`status` 或 `statusTimestampAfter` 过滤，并使用 `pageSize` 和 `pageToken`。 |
+| `CancelTask` | 停止 task 的运行。 |
+| `GetExtendedAgentCard` | 返回 agent card。 |
+
+该端点还接受 A2A v0.3 方法名 `message/send`、`message/stream`、`tasks/get` 和 `tasks/cancel`。
+
+### 继续对话
+
+消息的 `contextId` 是一个 Fleet thread ID。省略它可启动新 thread，或传入先前 task 的 `contextId` 以继续该对话。
+
+传入新的 UUID 作为 `contextId` 会使用该 ID 创建 thread。属于其他 agent 或你无法看到的 thread 会返回错误 `-32001`。
+
+### 处理长时间运行
+
+`SendMessage` 会保持请求打开，直到运行完成。对于运行时间较长的 agents，请使用 `SendStreamingMessage`：它的第一个事件会携带 task `id` 和 `contextId`。
+
+断开连接不会停止运行。之后可以调用 `GetTask` 获取结果，或调用 `CancelTask` 停止运行。
+
+### 响应 interrupts
+
+当 agent 需要决策时，task 会以 `TASK_STATE_INPUT_REQUIRED` 状态返回，并带有一个包含待处理 interrupt 的 `Interrupt` artifact。要回答，请发送一条消息，其中包含 task 的 `taskId`、`contextId` 以及一个携带 resume 值的 data part：
+
+```json
+{"data": {"resume": {"decisions": [{"type": "approve"}]}}}
+```
+
+决策应由用户做出，而不是由调用方 agent 做出。
+
+### A2A 限制
+
+- **请求大小**：请求体上限为 10 MiB。
+- **每个 thread 只能有一个运行**：一个 thread 一次只运行一个请求。
+- **不支持推送通知**：请使用 `GetTask` 轮询，或使用 `SendStreamingMessage`。
+- **card 上没有安全方案**：agent card 尚未列出 security schemes。请直接在 A2A 客户端中配置 `X-Api-Key` 和 `X-Tenant-Id` headers。
+
+## 另请参阅
+
+- [在代码中使用 Fleet agents](/langsmith/fleet/code)
+- [远程 MCP servers](/langsmith/fleet/remote-mcp-servers)
+- [访问与监督](/langsmith/fleet/access-and-oversight)
+- [Agent Server 中的 A2A 端点](/langsmith/server-a2a)
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/fleet/mcp-a2a-endpoints.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>

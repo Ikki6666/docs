@@ -2,7 +2,7 @@
 title: LangSmith CLI
 sidebarTitle: CLI
 icon: terminal-2
-description: 在终端中查询和管理 agent traces、runs、datasets、evaluators、experiments、insights 和 threads
+description: 在终端或编码代理中查询和管理 agent traces、runs、datasets、evaluators、experiments、insights 和 threads
 ---
 
 LangSmith CLI 是一个用于查询和管理 LangSmith 数据的命令行工具。它既适用于开发者，也适用于 AI 编码代理。默认输出为适合人类阅读的表格；如果需要用于脚本处理，可以使用 `--format json`。当你需要以可脚本化的方式访问 LangSmith 数据时，例如批量导出、自动化处理，或者给编码代理直接访问你的 [traces、runs 和 datasets](/langsmith/observability-concepts)，就可以使用它。
@@ -194,6 +194,29 @@ LANGSMITH_API_KEY="lsv2_..." langsmith profile create self-hosted \
 `LANGSMITH_ENDPOINT` 的优先级高于 profile 的 `api_url`。如果它在你的 shell 中被设置，那么你选择的每个 profile 都会解析到该 endpoint，这是导致命令在自托管 profile 处于激活状态时意外访问 LangSmith Cloud 的常见原因。在使用 profile 时请取消设置它，或者显式传入 `--api-url`。
 </Warning>
 
+## 设置编码代理
+
+`langsmith setup` 会为 Claude Code、Cursor 和 Codex 提供 LangSmith [skills](/langsmith/skills) 以及托管的 [LangSmith MCP server](/langsmith/langsmith-remote-mcp)。它会检测你机器上已安装的代理，展示将要进行的更改，并在写入前征求确认。再次运行时，不会更改任何已经设置好的内容。
+
+<Note>
+`langsmith setup` 需要 LangSmith CLI `v0.5.0` 或更高版本。从 `v0.6.0` 开始，它会安装 [`langchain-skills`](https://github.com/langchain-ai/langchain-skills) 插件，并替换此前从已弃用的 `langsmith-skills` 包安装的 skills。
+</Note>
+
+```bash
+langsmith setup                        # detect agents, preview, confirm
+langsmith setup --dry-run              # show the plan only
+langsmith setup --agent cursor --yes   # one agent, no prompt
+langsmith setup --no-skills            # MCP server only (or --no-mcp for skills only)
+```
+
+| Agent | Skills | MCP server |
+| --- | --- | --- |
+| Claude Code | `langchain-skills` 插件 | `langsmith`，用户作用域 |
+| Cursor | `~/.cursor/skills/<skill>` | `~/.cursor/mcp.json` 中的 `langsmith` |
+| Codex | `~/.codex/skills/<skill>` | `~/.codex/config.toml` 中的 `[mcp_servers.langsmith]` |
+
+不会写入 API key：每个代理都使用 OAuth 登录 MCP server。除非传入 `--force`，否则 `setup` 绝不会替换名为 `langsmith` 的 MCP 条目，也不会替换并非由它写入的 skill 目录。
+
 ## 快速开始
 
 以下命令涵盖了核心资源类型：
@@ -217,6 +240,15 @@ langsmith experiment list --dataset my-eval-set
 
 # Conversation threads
 langsmith thread list --project "<environment-tracer-session-name>"
+
+# Find what broke, then check that a fix worked
+langsmith investigate --project "<environment-tracer-session-name>"
+langsmith verify --project "<environment-tracer-session-name>" --since 2026-11-30T14:00:00Z
+
+# Turn a failing run into an example, run an experiment, and compare it with a baseline
+langsmith example create --dataset regressions --from-run <run-id>
+langsmith experiment run --dataset regressions --name candidate -- python app.py
+langsmith experiment compare baseline candidate
 
 # Sandboxes
 langsmith sandbox list
@@ -255,10 +287,17 @@ langsmith runs streaming query-v2 --project-id <project-id> --ai-search "llm cal
 
 **JSON**
 
-使用 `--format json` 通过管道、脚本或代理消费输出：
+使用 `--format json` 通过管道、脚本或代理消费输出。从 `v0.6.0` 开始，`--json` 是 `--format json` 的简写：
 
   ```bash
   langsmith --format json trace list --project "<environment-tracer-session-name>"
+  langsmith trace list --project "<environment-tracer-session-name>" --json
+  ```
+
+要在不安装 `jq` 的情况下筛选 JSON 输出，请使用 `--jq` 传入 jq 表达式；该选项隐含 `--format json`：
+
+  ```bash
+  langsmith trace list --project "<environment-tracer-session-name>" --jq '.[].trace_id'
   ```
 
 **写入文件**
@@ -268,6 +307,33 @@ langsmith runs streaming query-v2 --project-id <project-id> --ai-search "llm cal
   ```bash
   langsmith trace list --project "<environment-tracer-session-name>" -o traces.json
   ```
+
+stdout 只包含结果。从 `v0.6.0` 开始，相关提示会写入 stderr：存在多个 profile 时正在使用的 profile 和 workspace、因达到 `--limit` 而停止但仍有更多匹配项的列表，以及仅搜索了默认 7 天时间窗的 run 或 trace 列表。使用 `--format json` 或 `--jq` 时，每条提示都是一个包含 `notice` 字段的 JSON 对象。
+
+<Note>
+目前，通过管道传输或重定向的输出仍保持适合人类阅读的格式，CLI 会在 stderr 上发出警告。从 `v1.0.0` 开始，通过管道传输或重定向的输出默认使用 JSON。要在这一变更前后保持相同的输出，请在脚本中显式传入 `--format`。
+</Note>
+
+## 在脚本和代理中使用 CLI
+
+CLI 绝不会等待脚本或代理无法回答的提示，并且其错误信息会说明如何修复。
+
+- **破坏性命令需要 `--yes`。** 删除或覆盖数据的命令会在终端中请求确认。没有终端时，请传入 `--yes`。从 `v0.6.0` 到 `v1.0.0`，在没有终端且没有 `--yes` 的情况下运行命令时，仅当该命令以前从未请求过确认，或者 stdin 提供了 `y`，命令才会发出弃用警告并继续执行；否则会拒绝执行。从 `v1.0.0` 开始，它始终会拒绝执行。代理应先与用户确认，然后使用 `--yes` 重新运行。
+- **可安全重试的创建操作。** 从 `v0.6.0` 开始，`dataset create`、`prompt create` 和 `agents create` 接受 `--if-not-exists`；当资源已存在时，该参数会返回现有资源，而不是失败。
+- **错误信息会指出修复方法。** 从 `v0.6.0` 开始，未知子命令会失败并给出建议；未找到、workspace 和权限错误会指出接下来应运行的命令，例如 `langsmith workspaces list`。
+- **退出码。** 在 `v1.0.0` 之前，每次失败都会以 `1` 退出。从 `v0.6.0` 开始，可以设置 `LANGSMITH_EXIT_CODES=detailed` 立即使用详细退出码：
+
+| 退出码 | 含义 |
+| --- | --- |
+| `1` | 输入错误 |
+| `2` | 认证 |
+| `3` | 未找到 |
+| `4` | 冲突或方案限制 |
+| `5` | `--wait` 超时 |
+| `6` | 服务器错误或无法访问 |
+| `7` | 速率受限 |
+
+`langsmith docs agents` 会打印一份面向编码代理的任务型命令参考，内容根据已安装的 CLI 版本生成。
 
 ## 命令
 
@@ -321,6 +387,27 @@ langsmith thread list --project "<environment-tracer-session-name>" --last-n-min
 langsmith thread get <thread-id> --project "<environment-tracer-session-name>" --full
 ```
 
+### 排查失败并验证修复
+
+<Note>
+需要 LangSmith CLI `v0.5.0` 或更高版本。
+</Note>
+
+`investigate` 和 `verify` 各自执行一组固定的读取操作，并返回一份精简报告，因此代理只需调用一次，而不必串联多个 list 和 stats 命令。使用 `--format json` 时，建议的后续命令位于 `.next` 中。
+
+`investigate` 会将一个时间窗（默认：最近 24 小时）与其紧邻之前的基线（`--baseline`，默认 `7d`）进行比较：trace 数量、错误率、p50 和 p99 延迟以及成本。它会按 step 和 error 将最新的失败 runs 分组，将每个分组标记为新增或仍在持续，并列出 evidence trace ID 和相关未解决 issue。
+
+```bash
+langsmith investigate --project "<environment-tracer-session-name>"
+langsmith investigate --project "<environment-tracer-session-name>" --last-n-minutes 60 --baseline 24h --format json
+```
+
+`verify` 会检查修复后失败是否已经停止。请将 `--since` 设为修复上线的时间，并使用 `--match` 缩小要检查的失败范围。每个目标都会报告为 `fixed`、`still_failing`、`inconclusive`（runs 太少，无法判断）或 `no_traffic`，并且仅在修复后才出现的错误会列为 `new_failures`。
+
+```bash
+langsmith verify --project "<environment-tracer-session-name>" --since 2026-11-30T14:00:00Z --match RateLimitError
+```
+
 ### 管理 datasets
 
 `dataset export` 导出的是数据集中的 examples（行），而不是数据集元数据本身。
@@ -330,6 +417,7 @@ langsmith dataset list
 langsmith dataset list --name-contains eval
 langsmith dataset get my-dataset
 langsmith dataset create --name my-eval-set --description "QA pairs for v2"
+langsmith dataset create --name my-eval-set --if-not-exists   # v0.6.0+: returns the dataset if it exists
 langsmith dataset delete my-old-dataset --yes
 langsmith dataset export my-dataset ./data.json --limit 500
 langsmith dataset upload data.json --name new-dataset
@@ -349,22 +437,36 @@ langsmith example create --dataset my-dataset \
 langsmith example delete <example-id> --yes
 ```
 
+从 `v0.6.0` 开始，`--from-run` 可以将 runs 转换为 examples。每个 example 都会复制该 run 的 inputs、outputs 和 attachments，并将该 run 保留为其来源。`--from-run` 可以重复传入，`--from-run -` 会从 stdin 读取 run ID，`--skip-duplicates` 会跳过 inputs 已与 dataset 中某个 example 匹配的 runs。对于 chat 和 LLM datasets，服务器会将每个 run 转换为该 dataset 的格式。
+
+```bash
+langsmith example create --dataset regressions --from-run <run-id> --skip-duplicates
+langsmith run list --project "<environment-tracer-session-name>" --error --jq '.[].run_id' \
+  | langsmith example create --dataset regressions --from-run - --skip-duplicates
+```
+
 ### 管理 evaluators
 
 Evaluator 可以是离线的（在 experiment 中对 dataset 运行），也可以是在线的（对 agent environment 运行）。使用 `--sampling-rate` 只评估一部分生产环境 run，使用 `--replace` 则可以按名称覆盖已存在 evaluator。
 
+从 `v0.6.0` 开始，`evaluator upload` 会原样发送整个文件，因此导入语句和辅助函数都会保留。该文件必须定义 `perform_eval`（Python）或 `performEval`（JavaScript 或 TypeScript）。更早的版本需要 `--function`。
+
 ```bash
 langsmith evaluator list
-langsmith evaluator upload evals.py --name accuracy \
-  --function check_accuracy --dataset my-eval-set
+langsmith evaluator upload evals.py --name accuracy --dataset my-eval-set
 langsmith evaluator upload evals.py --name latency-check \
-  --function check_latency --project "<environment-tracer-session-name>" --sampling-rate 0.5
-langsmith evaluator upload evals.py --name accuracy \
-  --function check_accuracy_v2 --dataset my-eval-set --replace --yes
-langsmith evaluator delete accuracy --yes
+  --project "<environment-tracer-session-name>" --sampling-rate 0.5
+langsmith evaluator upload evals.py --name accuracy --dataset my-eval-set --replace --yes
+langsmith evaluator delete <evaluator-id> --delete-rules --yes
 ```
 
-### 查看 experiments
+<Warning>
+从 `v0.6.0` 开始，`--function` 已弃用，并将在 `v1.0.0` 中移除；该参数会上传单个函数，并将其重命名为 `perform_eval`。请改为在文件中定义 `perform_eval` 或 `performEval`。
+</Warning>
+
+<a id="view-experiments"></a>
+
+### 运行并比较实验
 
 `experiment list` 显示评估实验。如需查看与 agent environments 关联的 trace 存储目的地，请使用 [`project list`](#list-projects)。
 
@@ -372,6 +474,27 @@ langsmith evaluator delete accuracy --yes
 langsmith experiment list
 langsmith experiment list --dataset my-eval-set
 langsmith experiment get my-experiment-2024-01-15
+```
+
+<Note>
+`experiment run` 和 `experiment compare` 需要 LangSmith CLI `v0.6.0` 或更高版本。
+</Note>
+
+`experiment run` 会在 dataset 中的每个 example 上运行你的应用，并将结果记录为一个 experiment。`--` 之后的命令会针对每个 example 各运行一次，而且不经由 shell 执行。它会从 stdin 将该 example 的 inputs 读取为一个 JSON 对象，环境中会获得 `LANGSMITH_EXAMPLE_ID` 和 `LANGSMITH_RUN_ID`，并且必须将 outputs 作为一个 JSON 值打印到 stdout。如果退出码非零、发生超时（`--timeout`，默认 5 分钟），或输出不是 JSON，则该 example 会被记录为错误，其他 examples 仍会运行。
+
+```bash
+langsmith experiment run --dataset my-eval-set --name baseline -- python app.py
+langsmith experiment run --dataset my-eval-set --name candidate --metadata model=gpt-5 --concurrency 8 -- python app.py
+langsmith experiment run --dataset my-eval-set --split test --evaluator correctness -- node app.js
+```
+
+该 dataset 的 evaluators 会异步为 runs 评分，方式与它们为通过 SDK 运行的 experiments 评分相同，因此请稍后使用 `experiment get` 查看分数。`--evaluator` 会将评分限制为指定名称的 evaluator 规则。仅当 experiment 无法创建、记录或关闭时，该命令才会以非零状态退出。命令失败的 examples 会计入 `error_count`。
+
+`experiment compare` 会在同一 dataset 上将候选 experiment 与 baseline 进行比较。它会报告两个 experiment 各自的每项 feedback 分数、总成本、p50 和 p99 延迟、总 token 数和错误率，以及这些指标的变化，并列出表现变差的 examples：`pass_to_fail`、`score_drop` 或 `new_error`。分数越高视为越好。`--limit` 会限制列出的 examples 数量（默认 20）；`regression_count` 始终是完整计数。
+
+```bash
+langsmith experiment compare baseline candidate
+langsmith experiment compare baseline candidate --jq '.feedback.correctness.delta'
 ```
 
 ### 管理 insights
@@ -440,6 +563,25 @@ langsmith insights config delete <config-id> --project "<environment-tracer-sess
 Sandbox 命令可以让你构建 snapshot、创建 sandbox、执行命令、打开交互式控制台，以及把 TCP 端口隧道转发到 sandbox 内部运行的服务。
 
 完整 sandbox 命令说明请参见 [Sandbox CLI](/langsmith/sandbox-cli)。
+
+### 追踪 MCP server
+
+<Note>
+需要 LangSmith CLI `v0.6.0` 或更高版本。
+</Note>
+
+`langsmith mcp proxy` 会追踪 MCP server 处理的每次 tool 调用，且无需更改该 server。请在 agent 中注册该 proxy，以替代 server。agent 通过 stdio 与 proxy 通信；proxy 会启动 server，或在使用 `--url` 时转发到远程 server，并原样传递 MCP 消息。每次 `tools/call` 都会在 `--project` 指定的项目中变成一个 tool run，包含其参数和结果（默认值：先使用 `LANGSMITH_PROJECT`，再使用 `default`）。
+
+```bash
+claude mcp add everything -- langsmith mcp proxy --project my-mcp -- npx -y @modelcontextprotocol/server-everything
+langsmith mcp proxy --project my-mcp --url https://mcp.example.com/mcp --header "Authorization: Bearer $TOKEN"
+```
+
+`--header` 的值只会发送给 `--url`，绝不会发送给 LangSmith；LangSmith 凭据也绝不会发送给 `--url`。除非主机是 `localhost`，否则 `--url` 必须使用 HTTPS，并且会拒绝重定向到其他主机。Tracing 绝不会阻塞 server：没有 LangSmith 凭据时，proxy 会在 stderr 上发出警告，并在不进行 tracing 的情况下运行 server。
+
+<Warning>
+`--header` 的值是命令行参数，因此在共享机器上，其他用户可以在 proxy 运行期间从进程列表中看到这些值。在共享主机上，请避免以这种方式传递长期有效的凭据。
+</Warning>
 
 ### 管理 custom apps
 
