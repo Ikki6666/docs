@@ -1,0 +1,503 @@
+---
+title: 追踪你的 MCP 服务器
+sidebarTitle: MCP
+description: 在 LangSmith 中使用 Python 和 JavaScript SDK 追踪 Model Context Protocol 服务器上的每次 tool 调用，无需更改调用该服务器的 agent。
+---
+
+import AgentTracingPrerequisite from '/snippets/python/langsmith/agent-tracing-prerequisite.mdx';
+
+[Model Context Protocol (MCP)](https://modelcontextprotocol.io) 是一种开放协议，让 agent 能够调用服务器公开的 tool。当你构建 MCP 服务器时，LangSmith 可以帮助你了解 agent 在生产环境中如何使用你的 tool：追踪每次 tool 调用、监控使用情况和可靠性、发现故障，并评估 tool 质量。
+
+本指南介绍如何使用 LangSmith Python 或 JavaScript SDK 追踪你的 MCP 服务器，而无需更改调用该服务器的 agent。如果要追踪不属于你的服务器，请参阅[追踪不属于你的服务器](#trace-servers-you-do-not-own)。
+
+## 为什么要追踪 MCP 服务器
+
+你的 MCP 服务器是一个产品，agent 是它的用户。追踪它可以展示 agent 实际如何使用它：
+
+- **查看每次 tool 调用**：agent 发送的参数，以及你的服务器返回的结果。
+- **跟踪使用情况和可靠性**：预构建的 [dashboard](/langsmith/dashboards) 会以图表展示你最常调用的 tool 的 run 次数、错误率和延迟。
+- **及早发现故障**：返回 MCP 错误结果的调用会被标记为错误。针对错误率或延迟设置[告警](/langsmith/alerts)。
+- **改进你的 tool**：当你更改 tool 描述、schema 或响应时，用 [online evaluators](/langsmith/evaluation-concepts#online-evaluations) 为 tool 结果打分。
+
+## 工作原理
+
+你使用 LangSmith SDK 为服务器添加 tracing。服务器执行的每次 tool 调用都会在 LangSmith 中成为一个 `tool` run，无论该调用来自哪个 agent 或客户端。调用你的服务器的 agent 无需任何更改。
+
+```mermaid actions={false}
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, system-ui, sans-serif","lineColor":"#40668D","primaryColor":"#E5F4FF","primaryTextColor":"#030710","primaryBorderColor":"#006DDD","clusterBkg":"transparent"}}}%%
+flowchart LR
+    AG("<div style='padding:2px 6px'><b>任意 agent 或 MCP 客户端</b><br/>无需更改</div>")
+    SV("<div style='padding:2px 6px'><b>你的 MCP 服务器</b><br/>使用 LangSmith SDK 追踪</div>")
+    LS("<div style='padding:2px 6px'><b>LangSmith</b><br/>traces、dashboard 和告警</div>")
+
+    AG -->|"tools/call"| SV
+    SV -->|"每次调用生成一个 tool run"| LS
+
+    classDef neutral fill:#F2FAFF,stroke:#40668D,stroke-width:2px,color:#2F4B68,rx:10,ry:10
+    classDef process fill:#E5F4FF,stroke:#006DDD,stroke-width:2px,color:#030710,rx:10,ry:10
+    classDef output fill:#EBD0F0,stroke:#885270,stroke-width:2px,color:#441E33,rx:10,ry:10
+
+    class AG neutral
+    class SV process
+    class LS output
+```
+
+<AgentTracingPrerequisite />
+
+## 设置 tracing
+
+SDK 集成支持使用 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 和 [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) 构建的服务器。对于其他 MCP 库，请参阅[手动埋点 tool 调用](#instrument-tool-calls-manually)。
+
+<Tabs>
+<Tab title="Python">
+
+### 安装软件包
+
+<Note>
+需要 `langsmith>=0.16.3` 和 `mcp>=2`。`configure_mcp` 需要 `langsmith>=0.16.4`。对于使用 `mcp` 1.x 的服务器，请升级到 `mcp>=2`，或[手动埋点 tool 调用](#instrument-tool-calls-manually)。
+</Note>
+
+<CodeGroup>
+```bash pip
+pip install "langsmith>=0.16.4" "mcp>=2"
+```
+
+```bash uv
+uv add "langsmith>=0.16.4" "mcp>=2"
+```
+</CodeGroup>
+
+<a id="configure-your-environment"></a>
+
+### 配置环境
+
+在服务器进程中设置以下变量：
+
+```bash Shell
+export LANGSMITH_TRACING=true
+export LANGSMITH_API_KEY=<your-api-key>
+
+# Select the registered agent and environment
+export LANGSMITH_AGENT_ID="<your-agent-id>"
+export LANGSMITH_AGENT_ENVIRONMENT="local"
+
+# For LangSmith API keys linked to multiple workspaces, set the LANGSMITH_WORKSPACE_ID environment variable to specify which workspace to use.
+export LANGSMITH_WORKSPACE_ID=<your-workspace-id>
+```
+
+### 追踪你的服务器
+
+将 `MCPServer` 或底层 `mcp.server.lowlevel.Server` 传递给 `wrap_mcp_server`。服务器执行的每次 tool 调用都会成为一个 `tool` run：
+
+```python server.py
+from mcp.server.mcpserver import MCPServer
+
+from langsmith.integrations.mcp import wrap_mcp_server
+
+mcp = wrap_mcp_server(MCPServer("weather"))
+
+
+@mcp.tool()
+def get_weather(city: str) -> str:
+    """Get the weather for a city."""
+    return f"It is sunny in {city}."
+
+
+if __name__ == "__main__":
+    mcp.run(transport="streamable-http")
+```
+
+如果要追踪一个进程中的所有服务器，而不必逐个包装，可以在启动时、创建服务器之前调用一次 `configure_mcp`：
+
+```python
+from langsmith.integrations.mcp import configure_mcp
+
+configure_mcp()
+```
+
+`configure_mcp` 会对 `mcp` 包打补丁，因此调用之后创建的每个 `MCPServer` 或底层 `Server` 都会被追踪。它还会追踪同一进程中 `mcp.Client` 或 `mcp.ClientSession` 上的每次 `call_tool`。如果未安装 `mcp>=2`，它会返回 `False`。
+
+### 运行服务器并调用 tool
+
+启动服务器。它监听 `http://localhost:8000/mcp`：
+
+```bash
+python server.py
+```
+
+从任意 MCP 客户端（例如你的 agent）调用 tool。此客户端没有任何 tracing 代码：
+
+```python call_tool.py
+import asyncio
+
+from mcp import Client
+
+
+async def main():
+    async with Client("http://localhost:8000/mcp") as client:
+        result = await client.call_tool("get_weather", {"city": "Paris"})
+        print(result.content[0].text)
+
+
+asyncio.run(main())
+```
+
+</Tab>
+<Tab title="JavaScript">
+
+### 安装软件包
+
+<Note>
+需要 `langsmith>=0.14.2` 和 `@modelcontextprotocol/sdk`。
+</Note>
+
+<CodeGroup>
+```bash npm
+npm install langsmith @modelcontextprotocol/sdk zod
+```
+
+```bash yarn
+yarn add langsmith @modelcontextprotocol/sdk zod
+```
+
+```bash pnpm
+pnpm add langsmith @modelcontextprotocol/sdk zod
+```
+</CodeGroup>
+
+### 配置环境
+
+在服务器进程中设置以下变量：
+
+```bash Shell
+export LANGSMITH_TRACING=true
+export LANGSMITH_API_KEY=<your-api-key>
+
+# Select the registered agent and environment
+export LANGSMITH_AGENT_ID="<your-agent-id>"
+export LANGSMITH_AGENT_ENVIRONMENT="local"
+
+# For LangSmith API keys linked to multiple workspaces, set the LANGSMITH_WORKSPACE_ID environment variable to specify which workspace to use.
+export LANGSMITH_WORKSPACE_ID=<your-workspace-id>
+```
+
+### 追踪你的服务器
+
+将 `McpServer` 或底层 `Server` 传递给 `wrapMcpServer`。服务器执行的每次 tool 调用都会成为一个 `tool` run，包括在包装之后注册的 tool：
+
+```typescript
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { wrapMcpServer } from "langsmith/wrappers/mcp";
+import { z } from "zod";
+
+const server = wrapMcpServer(
+  new McpServer({ name: "weather", version: "1.0.0" })
+);
+
+server.registerTool(
+  "get_weather",
+  { inputSchema: { city: z.string() } },
+  async ({ city }) => ({
+    content: [{ type: "text", text: `It is sunny in ${city}.` }],
+  })
+);
+
+await server.connect(new StdioServerTransport());
+```
+
+如果要追踪一个进程中的所有服务器，而不必逐个包装，可以在启动时、注册 tool 之前调用一次 `configureMcp`：
+
+```typescript
+import { configureMcp } from "langsmith/wrappers/mcp";
+
+await configureMcp();
+```
+
+`configureMcp` 会同时 patch `@modelcontextprotocol/sdk` 的 ESM 和 CommonJS 构建，因此 `McpServer` 或底层 `Server` 上的每次 tool 调用都会被追踪。它还会追踪同一进程中的每次 `Client.callTool`。如果未安装 `@modelcontextprotocol/sdk`，它会解析为 `false`。
+
+### 运行服务器并调用 tool
+
+从任意 MCP 客户端（例如你的 agent）调用 tool。此客户端没有任何 tracing 代码。它会通过 stdio 启动编译后的服务器 `server.js`：
+
+```typescript
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const client = new Client({ name: "weather-agent", version: "1.0.0" });
+await client.connect(
+  new StdioClientTransport({
+    command: "node",
+    args: ["server.js"],
+    // Pass LANGSMITH_* variables through to the server process
+    env: process.env as Record<string, string>,
+  })
+);
+
+const result = await client.callTool({
+  name: "get_weather",
+  arguments: { city: "Paris" },
+});
+console.log(result.content);
+await client.close();
+```
+
+<Note>
+stdio 客户端只会向它启动的服务器进程传递少数默认环境变量，例如 `PATH` 和 `HOME`。请按示例传递 `env`，或在客户端的服务器配置中设置 `LANGSMITH_*` 变量。否则服务器不会进行 tracing。
+</Note>
+
+</Tab>
+</Tabs>
+
+## 在 LangSmith 中查看 traces
+
+打开 [LangSmith UI](https://smith.langchain.com?utm_source=docs&utm_medium=cta&utm_campaign=langsmith-signup&utm_content=langsmith-trace-with-mcp)，查看你的 agent environment 中的 traces。每次调用 `get_weather` 都会显示为一条独立的 trace，其中包含一个 `tool` run：
+
+```txt
+get_weather      tool run from your MCP server
+```
+
+每个 tool run 都会显示：
+
+- **输入和输出**：tool 参数，以及完整的 tool 结果。
+- **延迟**：tool 调用花费的时间。
+- **错误**：设置了 `isError` 的 tool 结果会显示为错误，并带有消息 `MCP tool returned an error`。
+
+来自 SDK 集成的 run 会带有 metadata `ls_integration: mcp`。按它筛选，即可只查看某个项目中的 MCP tool 调用。要查看跨调用的趋势，请打开该 environment 的预构建 [dashboard](/langsmith/dashboards)，其中包含你最常调用的五个 tool 的 run 次数、错误率和延迟。
+
+当服务器分配 MCP session ID 时（有状态的 streamable HTTP 服务器可以这样做），每个开启独立 trace 的 tool run 都会获得一个根据该 session 派生的 `thread_id`，因此该 session 的调用会归入同一个 [thread](/langsmith/threads)。通过 stdio 发起的调用、无状态请求，以及继续客户端 trace 的 run，都不会从服务器获得 thread ID。本页的示例服务器不会分配 session ID，因此每次调用都会显示为一条独立的 trace。
+
+## 高级 tracing
+
+上述设置已经足以追踪你的服务器。如果你还拥有 MCP 客户端，也请追踪它，并将客户端和服务器的 run 连接成一条 trace。客户端会在每次请求中发送 trace context，服务器会继续同一条 trace，即使二者运行在不同的进程中：
+
+```mermaid actions={false}
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, system-ui, sans-serif","lineColor":"#40668D","primaryColor":"#E5F4FF","primaryTextColor":"#030710","primaryBorderColor":"#006DDD","clusterBkg":"transparent"}}}%%
+flowchart LR
+    AG("<div style='padding:2px 6px'><b>你的 agent</b></div>")
+    CL("<div style='padding:2px 6px'><b>MCP 客户端</b><br/>使用 LangSmith SDK 追踪</div>")
+    SV("<div style='padding:2px 6px'><b>MCP 服务器</b><br/>使用 LangSmith SDK 追踪</div>")
+    LS("<div style='padding:2px 6px'><b>LangSmith</b><br/>一条 trace</div>")
+
+    AG --> CL
+    CL -->|"tools/call + trace context"| SV
+    CL -.->|"客户端 tool run"| LS
+    SV -.->|"服务器 tool run"| LS
+
+    classDef neutral fill:#F2FAFF,stroke:#40668D,stroke-width:2px,color:#2F4B68,rx:10,ry:10
+    classDef process fill:#E5F4FF,stroke:#006DDD,stroke-width:2px,color:#030710,rx:10,ry:10
+    classDef output fill:#EBD0F0,stroke:#885270,stroke-width:2px,color:#441E33,rx:10,ry:10
+
+    class AG neutral
+    class CL,SV process
+    class LS output
+```
+
+两端都完成追踪并连接后，调用 `get_weather` 会生成以下 trace：
+
+```txt
+weather_agent            your agent
+└── get_weather          tool run from the MCP client
+    └── get_weather      tool run from the MCP server
+```
+
+<Tabs>
+<Tab title="Python">
+
+### 追踪你的客户端
+
+将 `mcp.Client` 或 `mcp.ClientSession` 传递给 `wrap_mcp_client`。每次 `call_tool` 都会成为一个 `tool` run。当调用发生在被追踪的函数内时，该 run 会嵌套在该函数的 run 之下：
+
+```python client.py
+import asyncio
+
+from mcp import Client
+
+from langsmith import traceable
+from langsmith.integrations.mcp import wrap_mcp_client
+
+
+@traceable(name="weather_agent")
+async def main():
+    async with Client("http://localhost:8000/mcp") as client:
+        client = wrap_mcp_client(client)
+        result = await client.call_tool("get_weather", {"city": "Paris"})
+        print(result.content[0].text)
+
+
+asyncio.run(main())
+```
+
+还要在客户端进程中设置[配置环境](#configure-your-environment)一节中的 `LANGSMITH_*` 变量。
+
+### 连接客户端和服务器的 traces
+
+默认情况下，客户端和服务器的 run 会分别落在不同的 trace 中。当你同时拥有两端时，请在两端都设置 `distributed_tracing=True`。客户端会在请求的 `_meta` 字段中发送 trace context，服务器会继续该 trace：
+
+```python
+# client.py
+client = wrap_mcp_client(client, distributed_tracing=True)
+
+# server.py
+mcp = wrap_mcp_server(MCPServer("weather"), distributed_tracing=True)
+```
+
+完成此更改后，服务器的 `get_weather` run 会出现在客户端的 `get_weather` run 之下，位于 `weather_agent` trace 内。
+
+`configure_mcp` 也接受 `distributed_tracing`，它会应用于该进程中的每个服务器和客户端。在 `configure_mcp` 之上调用 `wrap_mcp_server` 或 `wrap_mcp_client` 时，每次 tool 调用只会记录一次，并且其 `distributed_tracing` 设置优先。
+
+<Warning>
+trace context 包含客户端的项目、tags 和 metadata。在客户端上，请仅对你自己拥有的服务器开启 `distributed_tracing`。在服务器上，该选项默认关闭，因此客户端无法将服务器的 run 放入其他 trace 或项目。只有在你也拥有客户端时，才应开启它。
+</Warning>
+
+如果请求携带的 trace context 无法解析，服务器会忽略它并启动一条新 trace。tool 调用仍会运行。有关 LangSmith 如何传播 trace context 的更多信息，请参阅[实现分布式 tracing](/langsmith/distributed-tracing)。
+
+</Tab>
+<Tab title="JavaScript">
+
+### 追踪你的客户端
+
+将 `@modelcontextprotocol/sdk` 中的 `Client` 传递给 `wrapMcpClient`。每次 `callTool` 都会成为一个 `tool` run。当调用发生在 `traceable` 函数内时，该 run 会嵌套在该函数的 run 之下：
+
+```typescript
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { traceable } from "langsmith/traceable";
+import { wrapMcpClient } from "langsmith/wrappers/mcp";
+
+const client = wrapMcpClient(
+  new Client({ name: "weather-agent", version: "1.0.0" })
+);
+await client.connect(
+  new StdioClientTransport({
+    command: "node",
+    args: ["server.js"],
+    env: process.env as Record<string, string>,
+  })
+);
+
+const weatherAgent = traceable(
+  async (city: string) => {
+    const result = await client.callTool({
+      name: "get_weather",
+      arguments: { city },
+    });
+    return result.content;
+  },
+  { name: "weather_agent" }
+);
+
+console.log(await weatherAgent("Paris"));
+await client.close();
+```
+
+还要在客户端进程中设置相同的 `LANGSMITH_*` 变量。
+
+### 连接客户端和服务器的 traces
+
+默认情况下，客户端和服务器的 run 会分别落在不同的 trace 中。当你同时拥有两端时，请在两端都设置 `distributedTracing: true`。客户端会在请求的 `_meta` 字段中发送 trace context，服务器会继续该 trace：
+
+```typescript
+// Client
+const client = wrapMcpClient(
+  new Client({ name: "weather-agent", version: "1.0.0" }),
+  { distributedTracing: true }
+);
+
+// Server
+const server = wrapMcpServer(
+  new McpServer({ name: "weather", version: "1.0.0" }),
+  { distributedTracing: true }
+);
+```
+
+完成此更改后，服务器的 `get_weather` run 会出现在客户端的 `get_weather` run 之下，位于 `weather_agent` trace 内。
+
+`configureMcp` 接受与 `wrapMcpServer` 和 `wrapMcpClient` 相同的选项，并将它们应用于该进程中的每个服务器和客户端。在 `configureMcp` 之上调用 `wrapMcpServer` 或 `wrapMcpClient` 时，每次 tool 调用只会记录一次，并且其设置优先。
+
+<Warning>
+trace context 包含客户端的项目、tags 和 metadata。在客户端上，请仅对你自己拥有的服务器开启 `distributedTracing`。在服务器上，该选项默认关闭，因此客户端无法将服务器的 run 放入其他 trace 或项目。只有在你也拥有客户端时，才应开启它。
+</Warning>
+
+如果请求携带的 trace context 无法解析，服务器会忽略它并启动一条新 trace。tool 调用仍会运行。有关 LangSmith 如何传播 trace context 的更多信息，请参阅[实现分布式 tracing](/langsmith/distributed-tracing)。
+
+### 配置包装器
+
+除 `distributedTracing` 之外，`wrapMcpServer`、`wrapMcpClient` 和 `configureMcp` 还接受 run 选项，例如 `client`、`project_name`、`tags` 和 `metadata`。例如，传入一个 LangSmith `Client`，以便在短生命周期进程退出前刷新 traces：
+
+```typescript
+import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
+import { Client } from "langsmith";
+import { wrapMcpClient } from "langsmith/wrappers/mcp";
+
+const langsmith = new Client();
+const client = wrapMcpClient(
+  new McpClient({ name: "weather-agent", version: "1.0.0" }),
+  { client: langsmith, tags: ["mcp"] }
+);
+
+// ... call tools ...
+
+await langsmith.awaitPendingTraceBatches();
+```
+
+有关刷新 traces 的更多信息，请参阅[在无服务器环境中追踪 JS 函数](/langsmith/serverless-environments)。
+
+</Tab>
+</Tabs>
+
+<a id="instrument-tool-calls-manually"></a>
+
+## 手动埋点 tool 调用
+
+如果你的服务器使用的 MCP 库不受 SDK 集成支持（例如 `mcp` 1.x），请使用 `traceable` 追踪 tool 调用。将 tool 的工作放入一个标记为 `run_type="tool"` 的函数中，并从 tool 处理函数调用它。此示例使用 `MCPServer` 进行说明。该模式在任何库中都相同：
+
+```python
+from mcp.server.mcpserver import MCPServer
+
+from langsmith import traceable
+
+mcp = MCPServer("weather")
+
+
+@traceable(run_type="tool", name="get_weather")
+def lookup_weather(city: str) -> str:
+    return f"It is sunny in {city}."
+
+
+@mcp.tool()
+def get_weather(city: str) -> str:
+    """Get the weather for a city."""
+    return lookup_weather(city)
+```
+
+不要将 `traceable` 用在 tool 处理函数本身。它会向函数签名添加一个 `config` 参数，该参数随后会出现在 tool 的输入 schema 中。有关 `traceable` 的更多信息，请参阅[自定义埋点](/langsmith/annotate-code)。
+
+<a id="trace-servers-you-do-not-own"></a>
+
+## 追踪不属于你的服务器
+
+SDK 集成追踪的是你运行的服务器和客户端。要追踪 agent 对第三方 MCP 服务器的调用，请改用以下方法之一：
+
+- **[LangSmith CLI proxy](/langsmith/langsmith-cli#trace-an-mcp-server)**：在任何本地或远程 MCP 服务器前面运行 `langsmith mcp proxy`，无需更改代码。
+- **[Tool Gateway](/langsmith/tool-gateway-traces)**：通过 Tool Gateway 调用 MCP 服务器的 agent 会为每次调用获得一条 trace。这些 trace 只记录 metadata，不记录 tool 参数或结果。
+
+## 另请参阅
+
+- [实现分布式 tracing](/langsmith/distributed-tracing)
+- [自定义埋点](/langsmith/annotate-code)
+- [针对 tool 错误率或延迟设置告警](/langsmith/alerts)
+- [使用 online evaluators 为 tool 结果打分](/langsmith/evaluation-concepts#online-evaluations)
+- [追踪 Claude Code 会话](/langsmith/trace-claude-code)，包括 agent 发起的 MCP tool 调用
+- [追踪 LangChain agent](/langsmith/trace-with-langchain)，包括使用 `langchain-mcp-adapters` 加载的 tool
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/trace-with-mcp.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>
