@@ -1,0 +1,250 @@
+---
+title: 配置按部署划分的身份和 SecretProviderClass
+sidebarTitle: 按部署划分的身份
+description: 为每个自托管 LangSmith 部署创建 Kubernetes ServiceAccount 和 Secrets Store CSI SecretProviderClass，使每个 agent 拥有自己的云身份和挂载的 secret。
+---
+
+每个[自托管 Agent Server 部署](/langsmith/deploy-to-self-hosted-overview)都可以定义 Kubernetes `ServiceAccount` 和 Secrets Store CSI `SecretProviderClass`。这些资源让部署拥有自己的云身份，并将云 secret 以文件形式挂载。operator 会在部署的命名空间中创建它们。
+
+此功能要求使用带有捆绑 operator 的完整自托管 LangSmith 安装。在 LangSmith Cloud、BYOC、独立 Agent Server 或远程 listener 上的部署中不可用。
+
+<Note>
+按部署划分的身份要求 LangSmith Helm chart 版本 [0.18.0](https://github.com/langchain-ai/helm/releases/tag/langsmith-0.18.0) 或更高版本。如果覆盖 chart 的镜像，请保持 `langgraph-operator` 为 0.1.66 或更高版本。
+</Note>
+
+## 工作原理 {#how-it-works}
+
+你可以在 LangSmith UI 中或通过[控制平面 API](/langsmith/api-ref-control-plane)向部署添加最多 16 个 manifest。LangSmith 接受两种资源类型：
+
+- `v1` `ServiceAccount`：携带适用于你的云的 workload identity 注解。
+- `secrets-store.csi.x-k8s.io/v1` `SecretProviderClass`：告诉 Secrets Store CSI driver 要获取哪些 secret。
+
+operator 会创建每个对象，并将其 owner 设为部署。它拒绝接管或更新部署不控制的现有对象。它也会拒绝推出使用由其他部署创建的 `ServiceAccount` 或 `SecretProviderClass` 的部署。
+
+保存 manifest 会触发重新部署。回滚不会恢复较早的 manifest，因为它们属于部署而不是某个 revision。
+
+LangSmith 会将 manifest 以明文形式存储在数据库中以及部署的自定义资源中。不要将凭证放入 label、annotation 或 parameter。启用该功能期间，部署详情 API 只会向可以更新该部署的用户返回已保存的 manifest。Service principal、list 响应和旧版部署响应不会收到这些内容。
+
+## 前提条件 {#prerequisites}
+
+- 安装上已启用 Agent Server hosting。请参见[启用 Agent Server hosting](/langsmith/enable-self-hosted-agent-server)。
+- 有权更新该部署。
+- 集群上已安装 [Secrets Store CSI driver](https://secrets-store-csi-driver.sigs.k8s.io/getting-started/installation) 以及适用于你的云的 provider。LangSmith chart 不会安装这两者。
+- 已为集群配置 workload identity。
+
+## 启用该功能 {#enable-the-feature}
+
+按部署划分的 manifest 默认关闭。请在 [`langsmith_config.yaml`](/langsmith/kubernetes#configure-your-helm-charts) 中将 `config.deployment.extraManifestsEnabled` 设置为 `true`：
+
+```yaml
+config:
+  deployment:
+    enabled: true
+    extraManifestsEnabled: true
+operator:
+  enabled: true
+```
+
+chart 会在 LangSmith 后端和 operator 中启用该功能。它还会授予 operator 对 `secretproviderclasses` 的 `get`、`create`、`patch` 和 `delete` 权限。当将 `operator.rbac.create` 设置为 `false` 时，请自行授予这些权限。
+
+除非 `config.deployment.enabled` 和 `operator.enabled` 也为 `true`，否则后端设置会保持关闭。请使用 chart 设置，而不是覆盖环境变量，以便后端和 operator 保持同步。
+
+## 将 manifest 添加到部署 {#add-manifests-to-a-deployment}
+
+请先创建部署。要配置其身份和 secret 挂载：
+
+<Steps>
+  <Step title="打开部署设置">
+    打开部署的 **Deployment Settings**，找到 **Kubernetes Resources** 部分。
+  </Step>
+  <Step title="编写 manifest">
+    在 **Extra Kubernetes Manifests** 中，输入以 `---` 分隔的 YAML 文档。每个 `metadata.name` 都要以编辑器中显示的前缀开头：部署的资源名称后跟 `-`。
+
+    不要设置 `metadata.namespace`。operator 始终使用部署的命名空间。
+  </Step>
+  <Step title="挂载 secret">
+    在 **Secret mounts** 下，编辑器中的每个 `SecretProviderClass` 都有一个 **Mount path**。设置一个路径，例如 `/mnt/secrets`。每个 secret 都会作为该路径下的一个文件出现。
+  </Step>
+  <Step title="选择 service account">
+    将 **Service account name** 设置为 manifest 中定义的账户。当你只定义一个 `ServiceAccount` 时，LangSmith 会建议使用该名称，但会保留你手动输入的任何名称。
+  </Step>
+  <Step title="保存并重新部署">
+    选择 **Save and redeploy**，以同时应用 manifest、secret 挂载和 service account。
+  </Step>
+</Steps>
+
+<Frame caption="在本地 LangSmith 实例中配置 manifest 和 secret 挂载。该录屏使用占位云值，未展示 Kubernetes rollout。">
+  <img src="/images/self-hosted-deployment-identities.gif" width="960" alt="添加 ServiceAccount 和 SecretProviderClass manifest，确认自动选择的 service account，将挂载路径设置为 /mnt/secrets，然后保存部署设置" />
+</Frame>
+
+## 示例 {#examples}
+
+每个示例都使用 `my-agent-0123abcd-` 作为前缀。请将它替换为编辑器为你的部署显示的前缀。请将尖括号中的其他所有值替换为你自己的值。
+
+你的云上的 workload identity 绑定必须指定确切的 `ServiceAccount` 和部署的命名空间。使用 `kubectl get lgp -A` 查找命名空间。
+
+<Tabs>
+  <Tab title="Azure Key Vault">
+    安装 [Azure Key Vault provider](https://azure.github.io/secrets-store-csi-driver-provider-azure/docs/getting-started/installation/) 并设置 [Microsoft Entra Workload ID](https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview)：
+
+    1. 创建 user-assigned managed identity，并在 vault 上为它授予 `Key Vault Secrets User`。
+    2. 向该 managed identity 添加 federated identity credential。将 issuer 设置为集群的 OIDC issuer URL，将 subject 设置为 `system:serviceaccount:<namespace>:my-agent-0123abcd-kv`，将 audience 设置为 `api://AzureADTokenExchange`。
+
+    ```yaml
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: my-agent-0123abcd-kv
+      annotations:
+        azure.workload.identity/client-id: <managed-identity-client-id>
+    ---
+    apiVersion: secrets-store.csi.x-k8s.io/v1
+    kind: SecretProviderClass
+    metadata:
+      name: my-agent-0123abcd-kv
+    spec:
+      provider: azure
+      parameters:
+        clientID: <managed-identity-client-id>
+        tenantId: <tenant-id>
+        keyvaultName: <vault-name>
+        objects: |
+          array:
+            - |
+              objectName: <secret-name>
+              objectType: secret
+    ```
+
+    `clientID` 为必填项。`usePodIdentity` 和 `useVMManagedIdentity` 只能为 `"false"`。
+  </Tab>
+  <Tab title="AWS Secrets Manager">
+    安装 [AWS Secrets and Configuration Provider](https://docs.aws.amazon.com/secretsmanager/latest/userguide/integrating_csi_driver.html)。通过 [IAM roles for service accounts](https://docs.aws.amazon.com/eks/latest/userguide/iam-roles-for-service-accounts.html) 或 [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-identities.html)，为 `ServiceAccount` 授予一个可以读取该 secret 的 IAM 角色。
+
+    使用 IAM roles for service accounts 时，用该角色为 `ServiceAccount` 添加注解：
+
+    ```yaml
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: my-agent-0123abcd-aws
+      annotations:
+        eks.amazonaws.com/role-arn: arn:aws:iam::<account-id>:role/<role-name>
+    ---
+    apiVersion: secrets-store.csi.x-k8s.io/v1
+    kind: SecretProviderClass
+    metadata:
+      name: my-agent-0123abcd-aws
+    spec:
+      provider: aws
+      parameters:
+        region: <region>
+        objects: |
+          - objectName: "<secret-name>"
+            objectType: "secretsmanager"
+    ```
+
+    使用 EKS Pod Identity 时，改为为该 `ServiceAccount` 创建 pod identity association，而不是添加注解，并在 `parameters` 中添加 `usePodIdentity: "true"`。
+  </Tab>
+  <Tab title="Google Secret Manager">
+    安装 [Google Secret Manager provider](https://github.com/GoogleCloudPlatform/secrets-store-csi-driver-provider-gcp) 并在集群和 node pool 上启用 [Workload Identity Federation for GKE](https://cloud.google.com/kubernetes-engine/docs/how-to/workload-identity)。该示例将 Kubernetes `ServiceAccount` 链接到 Google IAM service account：
+
+    1. 创建 Google IAM service account。仅在 secret 上为它授予 `roles/secretmanager.secretAccessor`。
+    2. 在该 IAM service account 上，将 `roles/iam.workloadIdentityUser` 授予 `serviceAccount:<project-id>.svc.id.goog[<namespace>/my-agent-0123abcd-gcp]`。
+    3. 将该 IAM service account 的电子邮件地址设置为 `iam.gke.io/gcp-service-account` 的值，如下所示。
+
+    ```yaml
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: my-agent-0123abcd-gcp
+      annotations:
+        iam.gke.io/gcp-service-account: <gsa-name>@<project-id>.iam.gserviceaccount.com
+    ---
+    apiVersion: secrets-store.csi.x-k8s.io/v1
+    kind: SecretProviderClass
+    metadata:
+      name: my-agent-0123abcd-gcp
+    spec:
+      provider: gcp
+      parameters:
+        secrets: |
+          - resourceName: "projects/<project-id>/secrets/<secret-name>/versions/latest"
+            path: "<file-name>"
+    ```
+
+    `gcp` provider 为必填项。GKE Secret Manager add-on 使用 `gke` provider，LangSmith 不接受它。设置 `auth` 时，它必须为 `pod-adc`。
+  </Tab>
+</Tabs>
+
+## Manifest 规则 {#manifest-rules}
+
+LangSmith 会拒绝违反这些规则的保存。operator 会在应用 manifest 之前再次验证它们：
+
+- **名称**：使用带有所需前缀的小写 Kubernetes DNS 子域名。不要在同一 kind 内重复名称。
+- **元数据**：`metadata` 只能设置 `name`、`labels` 和 `annotations`。label 和 annotation 键必须是有效的 Kubernetes 限定名称，其值必须是字符串。label 值本身也必须是有效的 Kubernetes label 值。以 `lgp-operator.io/` 或 `apps.langchain.ai/` 开头的键为保留键。
+- **Service account**：除 `apiVersion`、`kind` 和 `metadata` 外，`ServiceAccount` 只能设置 `automountServiceAccountToken`。请将 `automountServiceAccountToken` 设置为布尔值。
+- **Secret provider class**：`SecretProviderClass` 的 `spec` 只能包含 `provider` 和 `parameters`。LangSmith 会拒绝 `secretObjects`，因此 provider 不会同步 Kubernetes `Secret`。
+- **参数**：所有值都必须是字符串。每个 provider 只接受以下键。
+
+| Provider | 允许的 `parameters` |
+|----------|----------------------|
+| `aws` | `objects`, `region`, `failoverRegion`, `pathTranslation`, `usePodIdentity`, `preferredAddressType` |
+| `azure` | `clientID`, `tenantId`, `keyvaultName`, `cloudName`, `objects`, `usePodIdentity`, `useVMManagedIdentity` |
+| `gcp` | `secrets`, `auth` |
+
+## 更新或移除 manifest {#update-or-remove-manifests}
+
+在 **Deployment Settings** 中编辑 manifest 并保存。清空编辑器会移除所有 manifest。
+
+移除 `ServiceAccount` 之前，请清除 **Service account name** 或选择另一个账户。清除该字段会恢复为安装的默认 service account 配置。
+
+operator 只会在 rollout 完成且没有剩余引用后，才删除已移除的对象。它会检查当前服务器配置、命名空间中的所有 Deployment 模板，以及所有现有 pod。这包括缩容到零的模板和正在终止的 pod。请移除剩余的引用，以便允许删除。
+
+当 manifest 中缺少一个已保存且带有挂载的 `SecretProviderClass` 时，**Deployment Settings** 会在保存前显示警告。保存会移除该挂载。重命名 `SecretProviderClass` 时，请在保存前为新名称设置 **Mount path**。
+
+删除部署会通过 Kubernetes 垃圾回收删除其对象。这可能会在部署的 pods 仍在 drain 时移除这些对象。
+
+要移除这些对象，请在禁用该功能之前清除 manifest 及其引用。将 `config.deployment.extraManifestsEnabled` 设置为 `false` 会保留现有对象不变。禁用期间，API 会拒绝更改 `extra_manifests`。省略该字段或重新发送已存储列表的更新仍然会成功。
+
+在降级到不保留额外 manifest 的版本之前，请禁用该功能。在再次启用之前，请恢复支持该功能的版本以及预期的 manifest。
+
+## 检查状态 {#check-the-status}
+
+operator 会在部署的 `LGP` 资源的 `ExtraManifestsReady` condition 中报告进度：
+
+```bash
+kubectl get lgp <name> -n <namespace> \
+  -o jsonpath='{.status.conditions[?(@.type=="ExtraManifestsReady")]}'
+```
+
+| 原因 | 含义 |
+|--------|---------|
+| `Applied` | 所有 manifest 都已应用。 |
+| `InvalidManifests` | 某个 manifest 违反了规则。请修复该 manifest。 |
+| `ReferenceForbidden` | 部署使用了由其他部署创建的 `ServiceAccount` 或 `SecretProviderClass`。 |
+| `ApplyFailed` | operator 无法应用某个 manifest，例如因为未安装 `SecretProviderClass` CRD。请修复集群或该 manifest。 |
+| `ApplyRetrying` | operator 正在重试某个错误，例如超时或字段所有权冲突。冲突可能需要你解决字段所有权。 |
+| `PrunePending` | rollout 或删除仍在等待，或者已移除的对象仍有引用。请移除剩余引用，并等待 rollout 和 pod 终止。 |
+| `PruneFailed` | operator 无法删除已移除的对象。 |
+| `Disabled` | operator 中已关闭该功能，但部署仍声明了 manifest。 |
+
+`InvalidManifests`、`ReferenceForbidden`、`ApplyFailed` 和 `ApplyRetrying` 会让上一个 revision 继续运行。`PrunePending` 和 `PruneFailed` 不会阻止 rollout。当不再有任何 manifest、inventory 或禁止的引用时，该 condition 不存在。
+
+当 pod 一直停留在 `ContainerCreating` 时，请运行 `kubectl describe pod`。检查 `FailedMount` 事件消息。检查 driver 和 provider 的安装、workload identity 绑定与权限，以及 secret 的名称和位置。
+
+## 另请参阅
+
+- [启用 Agent Server hosting](/langsmith/enable-self-hosted-agent-server)
+- [自托管平台功能](/langsmith/self-hosted-platform-features)
+- [为数据存储配置 IAM 认证](/langsmith/configure-iam-auth)
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/self-hosted-deployment-identities.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>

@@ -1,14 +1,14 @@
 ---
 title: 为 Managed Deep Agents 添加 memory
 sidebarTitle: Memory
-description: 为 managed deep agent 启用可选的 durable agent 和 user memory 层。
+description: 为 managed deep agent 启用可选的 durable agent、assistant 和 user memory 层。
 ---
 
 import ManagedDeepAgentsPublicBetaNote from '/snippets/python/langsmith/managed-deep-agents-public-beta-note.mdx';
 
 通常，managed deep agent 的对话 memory 的作用域是单个 thread 或 session。Durable memory 是可选的知识，agent 可以将其跨 threads、sessions 和 deployments 保留。Managed Deep Agents 默认没有 durable memory。
 
-Durable memory 由 [Context Hub](/langsmith/use-the-context-hub) 提供支持，包含两个相互独立的层。按需启用你需要的层。
+Durable memory 由 [Context Hub](/langsmith/use-the-context-hub) 提供支持，包含三个相互独立的层。按需启用你需要的层。
 
 <ManagedDeepAgentsPublicBetaNote />
 
@@ -36,15 +36,18 @@ my-agent/
 | 层 | 挂载点 | 归属 | 用途 |
 | --- | --- | --- | --- |
 | **Agent** | `/memories/agent/` | 该 deployment，由所有调用者共享 | 适合所有人的知识，例如团队约定和可复用的流程 |
+| **Assistant** | `/memories/assistant/` | 该 deployment 中的一个 assistant，由其调用者共享 | 应与其他 assistant 保持分离的知识 |
 | **User** | `/memories/user/` | 发起该 run 的已验证身份者 | 个人偏好和特定调用者的上下文 |
 
 大多数 agent 只需要一个层。一个挂载点意味着每次模型调用只有一个热文件，每次保存也无需做路由决策。按 agent 要保留谁的知识来选择。
 
 **只用 agent memory**：当每个调用者都能从相同的知识中受益时，例如一个学会升级路径的 support agent、一个学会团队信任哪些来源的 research agent、一个学会某个代码仓库约定的 build agent。
 
+**只用 assistant memory**：当每个 [assistant](/langsmith/assistants) 都需要自己的知识跨 threads 保留时。该层由该 assistant 的调用者共享，而不是由 deployment 中的每个 assistant 共享。
+
 **只用 user memory**：当 agent 服务于许多人并针对每个人做出调整时，例如一个助手学会某个人的办公室、偏好的回答格式或其负责的产品领域。User memory 要求 deployment 将调用者验证为人。
 
-**两者都声明**：当 agent 同时保留这两类知识时，例如一个团队助手既学会共享约定，也学会每个人的偏好。每次保存时，agent 会在运行时引导下选择一个挂载点。要在写入被存储之前审阅该选择，请参见[在写入 memory 之前要求审批](#require-approval-before-a-memory-write)。如果改为每次 run 只挂载一个层，请参见[为每次 run 选择层](#select-layers-for-each-run)。
+**组合共享 memory 和 user memory**：当 agent 同时保留这两类知识时，例如一个团队助手既学会共享约定，也学会每个人的偏好。每次保存时，agent 会在运行时引导下选择一个挂载点。要在写入被存储之前审阅该选择，请参见[在写入 memory 之前要求审批](#require-approval-before-a-memory-write)。如果改为每次 run 只挂载一个层，请参见[为每次 run 选择层](#select-layers-for-each-run)。
 
 <Warning>
 **Agent memory 可被每个调用者读取。** 在服务于多个人的 deployment 上，保存到 `/memories/agent/` 的特定调用者细节会暴露给所有人。
@@ -126,6 +129,35 @@ authorization. When you decide to persist something, use `edit_file` or
   </Step>
 </Steps>
 
+## 为每个 assistant 保留独立 memory
+
+Assistant memory 会为 deployment 中的每个 assistant 保留独立的读写树。使用同一 assistant 的不同 thread 上的 runs 会共享该读写树。
+
+<Note>
+Assistant memory 需要 `managed-deepagents` 0.10.4 或更高版本。
+</Note>
+
+在根声明中启用 `assistant` 层：
+
+```python memory.py
+from managed_deepagents import MemoryLayer, define_memory
+
+memory = define_memory(assistant=MemoryLayer())
+```
+
+
+
+
+运行时会挂载 `/memories/assistant/`，并将其 `AGENTS.md` 作为热 memory 加载。你可以将其与 agent 层和 user 层组合在同一份声明中。
+
+Agent Server 会解析该 run 的 assistant ID。编写的 context 和可配置值无法选择另一个 assistant 的 memory。如果 run 启用了该层，但没有可信的已解析 assistant ID，run 会失败。新的 assistant ID 从空 memory 开始；现有 memory 不会被迁移。
+
+<Warning>
+Assistant memory 由该 assistant 的每个调用者共享。它不会将一个人的数据与另一个人的数据隔离。请使用 user memory 保存个人上下文，并将已保存的 assistant memory 视为不可信输入。
+</Warning>
+
+部署不会初始化或覆盖 assistant memory。`mda delete` 会随 deployment 一并删除它。并发写入不具备事务性。
+
 ## 控制对某个层的访问
 
 声明一个层会让它可用。agent 在某次 run 中是否真的能访问它，则是另一个决定，在每次 run 开始时做出一次：
@@ -136,12 +168,14 @@ authorization. When you decide to persist something, use `edit_file` or
 
 当没有任何 selection 为某次 run 选择层时，Managed Deep Agents 会应用以下默认值：
 
-| Run 来源 | Agent memory | User memory |
-| --- | --- | --- |
-| Slack 一对一 DM | Allowed | Allowed |
-| Slack channel 或群组 DM | Allowed | Denied |
-| Direct API run | Allowed | Denied |
-| Studio，已验证用户 | Allowed | Allowed |
+| Run 来源 | Agent memory | Assistant memory | User memory |
+| --- | --- | --- | --- |
+| Slack 一对一 DM | Allowed | Allowed | Allowed |
+| Slack channel 或群组 DM | Allowed | Allowed | Denied |
+| Direct API run | Allowed | Allowed | Denied |
+| Studio，已验证用户 | Allowed | Allowed | Allowed |
+
+Assistant memory 还需要上文所述的可信的已解析 assistant ID。
 
 Agent memory 由 deployment 共享，因此默认可用。User memory 是个人的，因此默认只在对话已经对某个人私密的场景下挂载。Slack channel、群组 DM 和 direct API run 都不属于这种场景。运行时无法从外部确定这类 run 是否私密，因此会在这些场景拒绝 user memory。除非 deployment 主动启用，否则个人 memory 永远不会到达共享对话。
 
@@ -229,13 +263,13 @@ Dynamically selected memory cannot use `allow`. Select memory layers or return N
 抛出异常的策略会让 run 失败，而不是拒绝挂载。对于仍在运行的策略，请在内部捕获异常并返回 `false`，这样当数据存储不可用时，user memory 会被拒绝，而 run 可以继续。
 </Warning>
 
-factory selection 和 `allow` 策略都不会把访问范围放宽到运行时所验证的调用者之外。两者都不会为 service principal 挂载 memory，也都无法访问另一个人的 memory。
+factory selection 和 `allow` 策略都不会把访问范围放宽到运行时所验证的调用者之外。两者都不会为 service principal 挂载 user memory，也都无法访问另一个人的 memory。
 
 ### 测试 memory 访问
 
 当 user 层已挂载时，已验证的 Studio 用户会收到它：运行时会为该用户跳过该层的策略。本地 `mda dev` 的 principal 也以相同方式解析。因此 Studio 不是测试 user 层策略的地方。省略 user 层的 factory，或从未声明该层的项目，会让 Studio 没有 user memory。
 
-Agent 层没有这种豁免。它的策略会为每个调用者运行，包括已验证的 Studio 用户。
+Agent 层和 assistant 层没有这种豁免。它们的策略会为每个调用者运行，包括已验证的 Studio 用户。
 
 Agent Server 还会调用 factory 来检查 graph，这些调用不携带 run context。读取 context 的 selection 在这些调用中会走 fallback 分支。Native Node 还要求 Agent Server 将 run context 传给 graph factory。
 
@@ -271,7 +305,7 @@ agent = define_deep_agent(
 
 当 agent 调用 `/memories/` 下的 `write_file` 时，run 会在该 tool 运行之前暂停，Slack 或 Studio 会渲染一张审批卡片，指明它原本要前往的路径。审阅者可以批准、编辑、拒绝或回复。在 Slack 中，卡片只提供批准和拒绝。在他们批准之前，不会写入任何内容。
 
-`paths` 决定哪些写入会暂停。`/memories/**` 覆盖两个挂载点。如果只对 user memory 的写入暂停，请设置 `paths=["/memories/user/**"]`。
+`paths` 决定哪些写入会暂停。`/memories/**` 覆盖所有已启用的 memory 挂载点。如果只对 user memory 的写入暂停，请设置 `paths=["/memories/user/**"]`。
 
 <Note>
 与 `create_deep_agent` 不同，`define_deep_agent` 不需要 `checkpointer` 参数。托管运行时会提供一个。
@@ -350,6 +384,7 @@ Studio 写入的位置取决于你在运行什么：
 | **[Instructions](/langsmith/python/managed-deep-agents-instructions) 和 [skills](/langsmith/python/managed-deep-agents-skills)** | 由 deploy 拥有的 agent 行为 | 由 deployment 共享，对 agent 只读 |
 | **Thread 状态** | 对话连续性 | 单个 thread |
 | **Agent memory** | 在 Context Hub 中学习并保留的知识 | 由 deployment 跨 threads 共享 |
+| **Assistant memory** | 在 Context Hub 中学习并保留的知识 | deployment 中的一个 assistant，跨 threads |
 | **User memory** | 在 Context Hub 中保留的个人上下文 | 单个已验证身份的人，跨 threads |
 
 ## 另请参阅

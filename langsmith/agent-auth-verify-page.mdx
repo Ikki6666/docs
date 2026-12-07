@@ -1,0 +1,200 @@
+---
+title: 为连接链接构建验证页面
+sidebarTitle: 构建验证页面
+description: 在用户通过 Tool Gateway 连接 OAuth 账号之前，验证登录到你应用的确实是目标用户。
+---
+
+import ToolGatewayBetaNote from '/snippets/python/langsmith/tool-gateway-beta-note.mdx';
+import AgentAuthVerifyPagePy from '/snippets/python/code-samples/agent-auth-verify-page-py.mdx';
+import AgentAuthVerifyPageJs from '/snippets/python/code-samples/agent-auth-verify-page-js.mdx';
+
+<ToolGatewayBetaNote />
+
+OAuth 连接链接让用户登录提供商并连接其账号。验证页面会在将用户引导至提供商之前，检查登录到你应用的人是否是目标用户。如果其他人打开了转发或泄露的链接，也无法代替该用户连接账号。
+
+[Agent Auth](/langsmith/agent-auth) 存储用户为 [Tool Gateway](/langsmith/tool-gateway) 调用而连接的提供商账号，例如其 Google 或 GitHub 账号。
+
+## 谁需要验证页面
+
+只有以下用户的 OAuth 连接链接可以使用验证页面：
+
+- **由后端指定身份的用户**：后端使用服务密钥发起调用，并在 [`X-LangSmith-Identity`](/langsmith/tool-gateway-identity#name-the-user-from-your-backend) 中指定用户。
+- **身份提供商的用户**：调用会携带用户访问令牌，该令牌来自[已关联到工作区的身份提供商](/langsmith/tool-gateway-identity#link-your-identity-provider)。
+
+当上述用户调用其尚未连接的 OAuth server 时，该调用会返回连接链接。请参阅[当调用方是用户时](/langsmith/tool-gateway-call-tools#when-the-caller-is-a-user)。
+
+要求输入 API key 的链接会跳过验证页面。拥有 LangSmith 登录账号的用户会登录 LangSmith，而不会访问你的验证页面。
+
+## 连接链接的工作方式
+
+符合条件的 OAuth 连接链接会打开一个 LangSmith 页面，显示提供商和目标用户。打开页面不会使用该链接，因此聊天预览不会消耗链接。只有第一个点击 **Continue** 的浏览器才能完成登录。
+
+接下来发生什么取决于工作区是否设置了验证页面：
+
+- **未设置验证页面**：浏览器会直接前往提供商。如果其他人使用该链接并登录，LangSmith 会将其提供商账号关联到目标用户。此后该用户的工具调用会使用错误的账号。
+- **已设置验证页面**：浏览器会前往你的验证页面。你的应用会识别已登录用户，并请求 LangSmith 确认该用户就是目标用户。仅在确认之后，浏览器才会继续前往提供商。
+
+连接链接背后的授权会话会在 LangSmith 创建后 10 分钟过期。
+
+## 设置验证页面
+
+每个工作区有一个验证页面 URL。在 UI 中查看该设置需要 `workspaces:read` 和 `workspaces:credentials:read-metadata` 权限。更改或移除该 URL 还需要 `workspaces:credentials:manage` 权限。
+
+该 URL 必须是绝对 `https` URL，最长 2048 字节。不得包含用户信息、片段或 `session_id` 查询参数。LangSmith 在重定向到你的页面时会保留其他所有查询参数。
+
+<Tabs>
+  <Tab title="UI">
+要在 LangSmith 中配置验证页面：
+
+1. 前往 **Settings** > **Workspace**，然后在 **Integrations** 下选择 **Agent Connections**。
+1. 打开 **Connect Links** 标签页。
+1. 在 **Verify Page** 行中，点击 **Set up**。
+1. 在 **Set Up Verify Page** 对话框中，输入 **Verify Page URL**，然后点击 **Save verify page**。
+
+该行随后会显示 URL。要更改 URL，请点击 **Edit**。要移除 URL，请点击 **Edit**，点击 **Remove**，然后确认。
+  </Tab>
+  <Tab title="API">
+使用具有 `workspaces:credentials:manage` 权限的 API key，将 URL 发送到 `PUT /v1/agent-auth/settings`：
+
+```bash
+curl -sS -X PUT "$LANGSMITH_ENDPOINT/v1/agent-auth/settings" \
+  -H "X-Api-Key: $LANGSMITH_API_KEY" \
+  -H "X-Tenant-Id: $LANGSMITH_WORKSPACE_ID" \
+  -H "Content-Type: application/json" \
+  -d '{"connect_link_verify_url": "https://app.example.com/agent-auth/verify"}'
+```
+
+如果 URL 不满足这些要求，API 会返回 `400`。要移除验证页面，请将 `connect_link_verify_url` 设为 `null` 或空字符串。
+
+要读取该设置，请发送 `GET /v1/agent-auth/settings`，这需要 `workspaces:credentials:read-metadata` 权限。设置验证页面后，响应为：
+
+```json
+{
+  "connect_link_verify_url": "https://app.example.com/agent-auth/verify"
+}
+```
+
+未设置验证页面时，响应会省略 `connect_link_verify_url`。
+  </Tab>
+</Tabs>
+
+## 构建验证页面
+
+当用户点击 **Continue** 时，LangSmith 会向你的验证页面发送 `303` 重定向，并在查询字符串中包含 `session_id=<uuid>`。在验证页面处理程序中：
+
+1. 读取 `session_id`，如果它不是 UUID，则拒绝。
+1. 识别登录到你应用的用户。如果无人登录，请提示用户登录，然后将其带回验证页面，并保留原始查询字符串。
+1. 从后端向 LangSmith [确认用户](#confirm-the-signed-in-user)。
+1. [根据响应采取操作](#act-on-the-response)：将浏览器重定向到 LangSmith 恢复 URL，或显示错误。
+
+如果页面确认之前会话已过期，确认请求会返回 `409`，用户需要新的链接。
+
+### 确认已登录用户 {#confirm-the-signed-in-user}
+
+发送不带请求体的 `POST /v1/agent-auth/oauth-authorization-sessions/<session-id>/confirmation`，并带上以下请求头：
+
+- **`X-Api-Key`**：具有 `workspaces:credentials:use` 或 `agent-auth-credentials:use` 权限的服务密钥。
+- **`X-Tenant-Id`**：工作区 ID。
+- **已登录用户**：`X-LangSmith-Identity` 或 `X-Agent-Auth-Principal-Authorization`，如下方示例所示。
+
+<Warning>
+请从后端发送确认请求。该请求会携带你的服务密钥，此密钥必须仅保存在你控制的服务器上。
+</Warning>
+
+要从后端指定用户，请发送 `X-LangSmith-Identity`，其值应与后端在 Tool Gateway 调用中为该用户发送的值相同，或者使用用户的主体 ID：
+
+```http
+POST /v1/agent-auth/oauth-authorization-sessions/<session-id>/confirmation
+X-Api-Key: <service-key>
+X-Tenant-Id: <workspace-id>
+X-LangSmith-Identity: <provider>:<user-id>
+```
+
+对于已关联身份提供商的用户，请改为在 `X-Agent-Auth-Principal-Authorization` 中发送该用户的访问令牌：
+
+```http
+POST /v1/agent-auth/oauth-authorization-sessions/<session-id>/confirmation
+X-Api-Key: <service-key>
+X-Tenant-Id: <workspace-id>
+X-Agent-Auth-Principal-Authorization: Bearer <user-access-token>
+```
+
+该请求头名称不同于 Tool Gateway 调用中携带同一令牌的 `Authorization` 请求头。
+
+### 根据响应采取操作 {#act-on-the-response}
+
+确认状态决定页面接下来执行的操作：
+
+| 状态 | 含义 | 页面操作 |
+| ------ | ------- | ------------------- |
+| `200` | 已登录用户与目标用户匹配。响应体为 `{"url": "<url>"}`。 | 使用 `303` 将浏览器重定向到 `url`。 |
+| `403` | 其他用户已登录你的应用、Agent Auth 不知道你指定的用户，或密钥缺少权限。 | 如果 `detail` 为 `the user is not the session's owner`，请告知用户该链接属于其他人。请参阅[处理用户不匹配](#handle-a-user-mismatch)。否则，显示通用错误。 |
+| 其他任何状态 | 请求格式错误，或无法确认会话。 | 显示通用错误。请参阅[故障排查](#troubleshoot)。 |
+
+返回的 `url` 是一次性 LangSmith 恢复 URL，而不是提供商登录 URL。它只会在点击了 **Continue** 的浏览器中启动提供商登录。错误响应使用 problem details JSON。`detail` 字段描述错误。
+
+### 示例
+
+使用 Python 的 [Starlette](https://starlette.dev/) 或 TypeScript 的 [Hono](https://hono.dev/) 将验证路由添加到应用服务器。两个示例都会读取以下环境变量：
+
+- **`LANGSMITH_ENDPOINT`**：你所在区域的 LangSmith API URL，例如 `https://api.smith.langchain.com`。请参阅[基础 URL](/langsmith/tool-gateway-api-ref#base-url)。
+- **`LANGSMITH_API_KEY`**：用于确认请求的服务密钥。
+- **`LANGSMITH_WORKSPACE_ID`**：工作区 ID。
+
+示例将用户标识为 `myapp:<user-id>`。将 `myapp` 替换为后端在 Tool Gateway 调用中发送的前缀。对于身份提供商的用户，请发送 `X-Agent-Auth-Principal-Authorization` 和该用户的访问令牌，而不是 `X-LangSmith-Identity`。
+
+<Warning>
+在应用中使用此路由之前，请将 `get_signed_in_user`（TypeScript 中为 `getSignedInUser`）替换为可验证应用已认证会话的查询。演示程序会读取未经验证的 cookie。不要将该 cookie 用作身份证明。
+</Warning>
+
+<CodeGroup>
+
+<AgentAuthVerifyPagePy />
+<AgentAuthVerifyPageJs />
+
+</CodeGroup>
+
+## 处理用户不匹配 {#handle-a-user-mismatch}
+
+如果已登录用户与目标用户不匹配，或 Agent Auth 无法识别你发送的身份，确认请求会返回 `403`。`detail` 为 `the user is not the session's owner`。LangSmith 会在提供商登录之前停止流程，并将会话标记为失败，`error_code` 设为 `user_mismatch`。
+
+告知用户该链接属于其他人。不要提供重试失败会话的选项。按照应用获取第一个链接的相同方式，为目标用户获取新的连接链接。
+
+要从后端检查是否不匹配，请使用验证页面中的 `session_id` 发送 `GET /v1/agent-auth/oauth-authorization-sessions/<session-id>`。读取用户拥有的会话需要 `workspaces:read` 或 `workspaces:credentials:read-metadata` 权限。如果发送身份提供商令牌，该令牌必须与会话所有者匹配。检查 `error_code` 是否为 `user_mismatch`。
+
+## 故障排查 {#troubleshoot}
+
+确认请求会返回以下错误：
+
+| 状态 | 原因 | 处理方法 |
+| ------ | ----- | ---------- |
+| `400` | 请求未指定用户。`detail` 为 `the signed-in user is required`。 | 发送 `X-LangSmith-Identity` 或 `X-Agent-Auth-Principal-Authorization`。 |
+| `400` | `X-LangSmith-Identity` 不是 `provider:user-id` 或主体 ID。 | 修正请求头值。 |
+| `403` | 密钥既没有 `workspaces:credentials:use` 也没有 `agent-auth-credentials:use`。`detail` 以 `confirming a connect link requires` 开头。 | 使用具有上述任一权限的服务密钥。 |
+| `403` | 已登录用户不是链接的用户，或 Agent Auth 不知道该身份。`detail` 为 `the user is not the session's owner`。 | 请参阅[处理用户不匹配](#handle-a-user-mismatch)。如果登录的是正确用户，请检查身份是否与后端在 Tool Gateway 调用中发送的值一致，然后获取新链接。 |
+| `404` | 该会话在此工作区中不存在。 | 检查 `X-Tenant-Id` 是否指定了签发该链接的工作区，以及页面是否原样传递了 `session_id`。 |
+| `409` | 会话不在等待确认。例如，用户尚未点击 **Continue**，或会话已失败或过期。`detail` 为 `OAuth authorization session is not waiting for confirmation`。 | 用户需要新的链接。 |
+
+LangSmith 还会在其自己的页面上显示错误：
+
+- **链接无法使用（`404`）**：检查用户是否打开了完整链接。如果仍无法使用，请用户获取新链接。
+- **链接已过期或已被使用（`410`）**：用户需要新的链接。
+- **链接已在另一个浏览器中继续（`409`）**：请在点击了 **Continue** 的浏览器中完成操作，或请用户获取新链接。
+
+## 另请参阅
+
+- [以用户和 agent 的身份调用](/langsmith/tool-gateway-identity)
+- [通过 Tool Gateway 调用工具](/langsmith/tool-gateway-call-tools)
+- [连接账号](/langsmith/tool-gateway-connect-accounts)
+- [Tool Gateway 工作原理](/langsmith/tool-gateway-how-it-works)
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/agent-auth-verify-page.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>

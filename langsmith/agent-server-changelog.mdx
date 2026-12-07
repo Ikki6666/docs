@@ -16,18 +16,18 @@ rss: true
 
 `langgraph-api` 维护三条发布流：
 
-- `latest`：每天早晨发布，包含最新的 bug 修复和测试功能。语义化版本使用 minor 版本上的 dev 标签，例如 `0.9.0.dev1`。
-- `rc`（release candidate）：每三周发布一次，并在 bake 窗口期内根据需要进行关键 bug 的补丁回填。适合想要测试下一个稳定版中某项功能的用户。语义化版本使用 minor 版本上的 rc 标签，例如 `0.9.0rc1`。
-- `stable`：每三周从 rc 发布。仅针对安全相关的依赖升级或关键 bug 修复发布补丁。这是新部署默认使用的版本，也推荐用于生产环境。语义化版本使用 minor 版本升级进行常规晋升（例如 `0.9.0`），使用 patch 版本升级进行回填（例如 `0.9.1`）。
+- `latest`：每个工作日早晨从主开发线发布，前提是有新变更，包含最新的 bug 修复和测试功能。语义化版本使用 minor 版本上的 dev 标签，例如 `0.9.0.dev1`。
+- `rc`（release candidate）：每两周开启一个新的 minor 版本发布周期。在 bake 窗口期内，每个工作日会在有符合要求的变更时发布 release candidate 构建。适合想要测试下一个稳定版中某项功能的用户。语义化版本使用 minor 版本上的 rc 标签，例如 `0.9.0rc1`。
+- `stable`：每两周从 rc 晋升一个新的 minor 版本，例如 `0.9.0`。默认情况下，最新的两个稳定 minor 版本线会通过 patch 版本获得支持，例如 `0.9.1`。patch 版本包含安全修复（例如针对 CVE 的依赖项更新）和关键 bug 修复，在有符合条件的修复时，发布频率最高可达每天一次。这是新部署默认使用的版本，也推荐用于生产环境。
 
 部署默认使用最新的 `stable` 版本，并在每次新 revision 时自动更新到最新的 `stable` 版本。如需固定到某个版本，请在 langgraph.json 中将 [`api_version`](/langsmith/cli#pinning-api-version) 设置为目标版本。
 
 ## v0.20
 
-最新版本：`0.20.0rc2`
+最新版本：`0.20.0rc5`
 
 <Callout icon="info" color="#F59E0B">
-此 minor 版本仍是 release candidate。最新的稳定版本是 `0.19.2`。
+此 minor 版本仍是 release candidate。最新的稳定版本是 `0.19.3`。
 </Callout>
 ### 变更
 
@@ -45,6 +45,8 @@ rss: true
 - 为 run 新增 `refused_resume`，当严格 resume 拒绝某个 run 的回答时设置。
 - Cron 接受 `tools` 和 `lifecycle` stream mode，并且 `GET /info` 会报告 `flags.cron_stream_lifecycle`。
 - 新增 `LS_APM_DATADOG_USE_EXTERNAL_AGENT`，用于将 Datadog traces 发送到现有的 Datadog Agent（sidecar 或主机），而不是内嵌 agent
+- 新增 `CORE_LOG_FILE`，用于将 core gRPC 应用日志镜像到文件，并支持基于 rename 的轮转。
+- 为 thread stream 新增 `run_status` 事件（`lifecycle` 和 `run_modes` 模式），在每次 run 状态变更时发送；当 Redis 达到内存限制时继续向活跃订阅者流式传输；并修复 `langgraph dev` 的 thread stream 有时丢失事件的问题。
 
 #### 修复
 - 修复数据库写入停止响应时 checkpoint 写入无限期挂起的问题。`CHECKPOINT_MAX_BATCH_SIZE`、`CHECKPOINT_BATCH_DELAY`、`CHECKPOINT_QUEUE_SIZE` 和 `CHECKPOINT_PEEK_TIMEOUT` 设置现在会生效。
@@ -62,6 +64,11 @@ rss: true
 - 修复同一 thread 上较早的 delayed run 被取消后，后续 delayed run 最多延迟一分钟才启动的问题。
 - 修复删除 run 后其 checkpoint 仍留在 custom checkpointer 中的问题。
 - 修复当 graph 的流式速度快于服务器发布事件的速度（例如 model 流式输出 token）时，已取消的 run 仍完成正在运行的步骤并保存其输出的问题。
+- 通过需显式启用的后台清理（`LS_GIN_CLEANUP_ENABLED`）缓解大型 thread GIN pending list 导致的 run 创建 lock 超时。
+- 避免长时间读取 thread history 阻塞同一服务器上的其他请求和正在运行的 stream。
+- 将 run 和 sweep 失败 metrics 初始化为零，以便 Prometheus 在抓取基线后能统计到第一个事件。
+- 修复从过去的 checkpoint 分叉或更新 subgraph 的 state update 之后 thread values 和 status 不正确的问题，该问题会把 forked-from 或 subgraph state 存储到 thread 上。
+- 修复当 `before` 是 checkpoint config 时使用 `before` 进行 thread history 分页的问题；该问题会在 in-memory runtime 上再次返回最新的 checkpoint，并在 Postgres runtime 的 Python checkpointer 上以 500 失败。
 
 #### 安全
 - Wolfi -fips 镜像中的 Python 包（psycopg、cryptography、grpcio）现在使用镜像内经过 FIPS 验证的 OpenSSL，而不是它们各自捆绑的副本。
@@ -80,6 +87,35 @@ rss: true
 - 不再支持低于 1.2.6 的 langgraph 版本；该变更修复了嵌套 subgraph checkpoint 被保存在父级 namespace 下的问题。
 
 <Accordion title="v0.20 releases">
+<Update label="2026-12-04" tags={["agent-server"]}>
+## v0.20.0rc5
+
+### 新功能
+- 为 thread stream 新增 `run_status` 事件（`lifecycle` 和 `run_modes` 模式），在每次 run 状态变更时发送；当 Redis 达到内存限制时继续向活跃订阅者流式传输；并修复 `langgraph dev` 的 thread stream 有时丢失事件的问题。
+
+### 修复
+- 修复当 `before` 是 checkpoint config 时使用 `before` 进行 thread history 分页的问题；该问题会在 in-memory runtime 上再次返回最新的 checkpoint，并在 Postgres runtime 的 Python checkpointer 上以 500 失败。
+
+</Update>
+<Update label="2026-12-04" tags={["agent-server"]}>
+## v0.20.0rc4
+
+### 修复
+- 修复从过去的 checkpoint 分叉或更新 subgraph 的 state update 之后 thread values 和 status 不正确的问题，该问题会把 forked-from 或 subgraph state 存储到 thread 上。
+
+</Update>
+<Update label="2026-12-02" tags={["agent-server"]}>
+## v0.20.0rc3
+
+### 新功能
+- 新增 `CORE_LOG_FILE`，用于将 core gRPC 应用日志镜像到文件，并支持基于 rename 的轮转。
+
+### 修复
+- 通过需显式启用的后台清理（`LS_GIN_CLEANUP_ENABLED`）缓解大型 thread GIN pending list 导致的 run 创建 lock 超时。
+- 避免长时间读取 thread history 阻塞同一服务器上的其他请求和正在运行的 stream。
+- 将 run 和 sweep 失败 metrics 初始化为零，以便 Prometheus 在抓取基线后能统计到第一个事件。
+
+</Update>
 <Update label="2026-11-30" tags={["agent-server"]}>
 ## v0.20.0rc2
 
@@ -143,7 +179,7 @@ rss: true
 
 ## v0.19
 
-最新版本：`0.19.2`
+最新版本：`0.19.3`
 ### 变更
 
 #### 新功能
@@ -155,6 +191,15 @@ rss: true
 - Cron 接受 `tools` 和 `lifecycle` stream mode，并且 `GET /info` 会报告 `flags.cron_stream_lifecycle`。
 - 新增 `A2A_ALLOWED_DATA_MIME_TYPES` 设置，允许包含所列 MIME 类型的 agent data content block 以 DataParts 形式通过 A2A 响应传递，并保留其 metadata。
 - 新增 `LS_APM_DATADOG_USE_EXTERNAL_AGENT`，用于将 Datadog traces 发送到现有的 Datadog Agent（sidecar 或主机），而不是内嵌 agent
+- 新增 `CORE_LOG_FILE`，用于将 core gRPC 应用日志镜像到文件，并支持基于 rename 的轮转。
+- 默认启用优化后的 streaming（`FF_OPTIMIZED_STREAMING`）。run join 和 thread stream 会读取每个 run 存储的事件，从 checkpoint 发起的 join 可以恢复任何 run，而不只是通过 `stream_resumable` 创建的 run。如需关闭，请在升级后单独执行一次 deploy 并设置 `FF_OPTIMIZED_STREAMING=false`。如果设置了 `FF_OPTIMIZED_STREAMING=true`，请在本次升级期间以及升级后至少一小时内保持该设置。在 Redis Cluster 上，移除显式的 `true` 需要两次 deploy。具体步骤请参阅 [`FF_OPTIMIZED_STREAMING`](/langsmith/env-var-cloud#ff_optimized_streaming)。
+- 无论 `stream_resumable` 如何设置，服务器都会将每个 run 的 stream event 在 Redis 中存储 `RESUMABLE_STREAM_TTL_SECONDS`（默认 2 分钟），以便客户端可以重新加入任何 run；从开头加入的 thread stream 会重放该窗口内仍存在的每个 run。这些事件占用的 Redis 内存可能达到 run 每秒流式传输的字节数乘以 `RESUMABLE_STREAM_TTL_SECONDS` 的两倍，再乘以 1.35。请参阅 [为 streaming 设置 Redis 内存大小](/langsmith/agent-server-scale#size-redis-memory-for-streaming)。
+- 为 run stream 新增 `namespace` 查询参数（`GET /threads/{thread_id}/runs/{run_id}/stream`、`POST /threads/{thread_id}/runs/stream` 和 `POST /runs/stream`），以便客户端流式传输单个对话：主 agent 的对话（`namespace=`）或某个 subagent 的对话（`namespace=tools:<task_id>`），两者都不包含其启动的 subagent。
+- 为 run join stream 新增 `checkpoint_id`，以便已加载 thread state 的客户端在该 checkpoint 之后重新加入 run，而不是重放它。当客户端应收到的事件可能缺失时，stream 会发送 `gap` 事件；run join 会以 422 拒绝格式错误的 `Last-Event-ID` 或 `checkpoint_id`。
+- run stream 现在以 `end` 事件结束，说明 run 的结束方式：`success`（run 在 interrupt 处停止时也如此）、`error`、`timeout`、`interrupted`（已取消），或无状态 run 的 `rollback`。以前通过检查最后一个事件来判断失败的代码，现在应查找 `error` 事件。
+- run stream 接受 `lifecycle` stream mode，该模式会在每个 subagent 开始和结束时发送事件，并附带启动它的 tool call 的 ID。`tools` stream mode 现在以 React `useStream` hook 读取的格式发送 tool 事件（langgraph 1.2.19 或更高版本，或 @langchain/langgraph 1.6.0 或更高版本）。除 `langgraph dev` 外，指定 `stream_mode` 的 join 还会收到每次 attempt 的 `metadata` 事件。
+- 通过 ID 回答 interrupt 的 run 现在会告知该 thread 的其他客户端哪些 interrupt 已被回答：thread stream 会收到 `interrupts` 事件，event streaming API 客户端会收到 `input.answered`，以便其他标签页隐藏这些 interrupt。
+- `lifecycle` 模式下的 thread stream 现在也会发送 `interrupts` 事件，包括在 `langgraph dev` 上，以便监视 thread 的客户端了解另一个客户端回答了哪些 interrupt。
 
 #### 修复
 - Fixes checkpoint writes from JS graphs continuing to run after the graph's request to the checkpointer timed out.
@@ -166,6 +211,9 @@ rss: true
 - 当只需要重放一小段 checkpoint 历史时，加快 thread state 读取。
 - 修复当 deployment 的 requirements 替换基础镜像中捆绑的包（例如 `mcp`）时，Agent Server 因仍会导入镜像版本中的陈旧编译文件而无法启动的问题。同时修复 `/info` 在不支持 `strict_resume` 的 langgraph 版本上仍报告该字段的问题。
 - 修复当 graph 的流式速度快于服务器发布事件的速度（例如 model 流式输出 token）时，已取消的 run 仍完成正在运行的步骤并保存其输出的问题。
+- 将 run 和 sweep 失败 metrics 初始化为零，以便 Prometheus 在抓取基线后能统计到第一个事件。
+- 当 Redis 达到内存限制时继续向活跃订阅者流式传输事件，释放过期的 stream 条目以便 Redis 自行恢复，并告知正在恢复的客户端哪些事件无法存储。
+- 修复对在启动前已被取消或已经结束的 run 执行 join 时不返回结果的问题：run stream join 现在会以该 run 的 error 结束，`/join` 和 `/wait` 会将其作为 `__error__` 返回。
 
 #### 安全
 - 将捆绑的 langgraph 升级到 1.2.14（GHSA-3fx2-cqw9-xr3c），并将 langgraph-checkpoint-postgres 升级到 3.1.3（GHSA-6hmw-9432-67qq）。run 输出以及 `values` 和 `updates` stream event 中的 interrupt 现在包含 `response_schema`（未设置时为 `null`）。
@@ -174,6 +222,17 @@ rss: true
 - The Agent Server OpenAPI spec is now titled "LangSmith Agent Server".
 
 <Accordion title="v0.19 releases">
+<Update label="2026-12-03" tags={["agent-server"]}>
+## v0.19.3
+
+### 新功能
+- 新增 `CORE_LOG_FILE`，用于将 core gRPC 应用日志镜像到文件，并支持基于 rename 的轮转。
+
+### 修复
+- 将 run 和 sweep 失败 metrics 初始化为零，以便 Prometheus 在抓取基线后能统计到第一个事件。
+- 当 Redis 达到内存限制时继续向活跃订阅者流式传输事件，释放过期的 stream 条目以便 Redis 自行恢复，并告知正在恢复的客户端哪些事件无法存储。
+
+</Update>
 <Update label="2026-12-01" tags={["agent-server"]}>
 ## v0.19.2
 
@@ -281,11 +340,20 @@ rss: true
 ### New Features
 - `langgraph dev` runs on the Go core with SQLite, matching deployed servers more closely.
 - On 0.19 only, set `FF_INMEM_CORE=false` to run `langgraph dev` on the Python in-memory runtime instead of the Go core; install `langgraph-runtime-inmem>=0.39,<0.40` if your environment doesn't already have it. Data saved by one runtime doesn't appear in the other.
+- Turns on optimized streaming (`FF_OPTIMIZED_STREAMING`) by default. Run joins and thread streams read each run's stored events, and a join from a checkpoint resumes any run, not only runs created with `stream_resumable`. To turn it off, set `FF_OPTIMIZED_STREAMING=false` in its own deploy after upgrading. If you set `FF_OPTIMIZED_STREAMING=true`, keep it through this upgrade and for at least an hour after it. On Redis Cluster, removing an explicit `true` takes two deploys. For the steps, see [`FF_OPTIMIZED_STREAMING`](/langsmith/env-var-cloud#ff_optimized_streaming).
+- Stores every run's stream events in Redis for `RESUMABLE_STREAM_TTL_SECONDS` (2 minutes by default), whatever `stream_resumable` says, so a client can rejoin any run, and a thread stream joined from the start replays every run still in that window. Redis memory for these events can reach the bytes your runs stream per second, times twice `RESUMABLE_STREAM_TTL_SECONDS`, times 1.35. See [Size Redis memory for streaming](/langsmith/agent-server-scale#size-redis-memory-for-streaming).
+- Adds a `namespace` query parameter to run streams (`GET /threads/{thread_id}/runs/{run_id}/stream`, `POST /threads/{thread_id}/runs/stream` and `POST /runs/stream`), so a client can stream one conversation: the main agent's (`namespace=`) or one subagent's (`namespace=tools:<task_id>`), each without the subagents it starts.
+- Adds `checkpoint_id` to the run join stream, so a client that loaded a thread's state rejoins the run after that checkpoint instead of replaying it. The stream sends a `gap` event when events the client should receive may be missing, and a run join rejects a malformed `Last-Event-ID` or `checkpoint_id` with 422.
+- Run streams now end with an `end` event that says how the run ended: `success` (also when the run stops at an interrupt), `error`, `timeout`, `interrupted` (cancelled), or `rollback` for a stateless run. Code that checked the last event to spot a failure should look for an `error` event instead.
+- Run streams accept the `lifecycle` stream mode, which sends an event when each subagent starts and ends, with the ID of the tool call that started it. The `tools` stream mode now sends tool events in the shape the React `useStream` hook reads (langgraph 1.2.19 or later, or @langchain/langgraph 1.6.0 or later). Except on `langgraph dev`, a join that names `stream_mode` also receives each attempt's `metadata` event.
+- A run that answers interrupts by ID now tells the thread's other clients which ones: thread streams get an `interrupts` event, and event streaming API clients get `input.answered`, so other tabs can hide them.
+- Thread streams in `lifecycle` mode now also send the `interrupts` event, including on `langgraph dev`, so a client watching a thread learns which interrupts another client answered.
 
 ### Fixes
 - Fixes checkpoint writes from JS graphs continuing to run after the graph's request to the checkpointer timed out.
 - Fixes the per-priority queue metrics to count only runs that can start, and renames them to `lg_api_num_startable_runs` and `lg_api_startable_runs_wait_time_{max,med}`; the `/metrics?format=json` keys under `queue.by_priority` change to match.
 - Fixes store reads over 4 MiB failing with `RESOURCE_EXHAUSTED`.
+- Fixes joins of a run that was cancelled before it started, or that had already ended, returning no outcome: a run stream join now ends with the run's error, and `/join` and `/wait` return it as `__error__`.
 
 ### General Notes
 - The Agent Server OpenAPI spec is now titled "LangSmith Agent Server".
@@ -295,7 +363,7 @@ rss: true
 
 ## v0.18
 
-最新版本：`0.18.6`
+最新版本：`0.18.7`
 ### 变更
 
 #### 新功能
@@ -315,6 +383,7 @@ rss: true
 - Run attempts are now stored in postgres. Note that during rollout of this change active runs might run for more than the allocated number of retries on failure.
 - Adds a feature flag to opt into multi-process execution mode, which spins up separate python processes to execute runs. Set `DISPATCH_MODE=multi-process` so the Go queue worker claims background runs and executes them. This is a beta feature in active development. It is only available for python at the moment.
 - Emits terminal run failure metrics (`lg_api_run_failed_terminal_counter`, labeled by `error_category`) and sweeper failure metrics (`lg_api_sweep_failed_counter`) in multi-process mode.
+- 新增 `CORE_LOG_FILE`，用于将 core gRPC 应用日志镜像到文件，并支持基于 rename 的轮转。
 
 #### 修复
 - MCP tool results are now JSON instead of Python repr() text, failed runs include the error message, and a tool that pauses on interrupt() returns an explicit error result instead of looking like a success.
@@ -373,6 +442,7 @@ rss: true
 - Fixes store reads over 4 MiB failing with `RESOURCE_EXHAUSTED`.
 - Fixes usage reporting from self-hosted agent servers behind an egress proxy. The usage reporting client now honours `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`.
 - 修复当 deployment 的 requirements 替换基础镜像中捆绑的包（例如 `mcp`）时，Agent Server 因仍会导入镜像版本中的陈旧编译文件而无法启动的问题。
+- 将 run 和 sweep 失败 metrics 初始化为零，以便 Prometheus 在抓取基线后能统计到第一个事件。
 
 #### 安全
 - Store operations from graphs now reject namespace labels that are empty or contain `.`, as the HTTP store API does, so such a label can no longer read or change another namespace's items.
@@ -389,6 +459,16 @@ rss: true
 - 将 JavaScript runtime 中锁定的 Vite 版本更新到已修补版本，以应对已发布的安全公告。
 
 <Accordion title="v0.18 releases">
+<Update label="2026-12-03" tags={["agent-server"]}>
+## v0.18.7
+
+### 新功能
+- 新增 `CORE_LOG_FILE`，用于将 core gRPC 应用日志镜像到文件，并支持基于 rename 的轮转。
+
+### 修复
+- 将 run 和 sweep 失败 metrics 初始化为零，以便 Prometheus 在抓取基线后能统计到第一个事件。
+
+</Update>
 <Update label="2026-11-25" tags={["agent-server"]}>
 ## v0.18.6
 
@@ -579,7 +659,7 @@ rss: true
 
 ## v0.17
 
-最新版本：`0.17.9`
+最新版本：`0.17.10`
 ### 变更
 
 #### 新功能
@@ -592,6 +672,7 @@ rss: true
 - Defaults to the Go checkpointer on langgraph >= 0.5; set `PREFER_GRPC_CHECKPOINTER=false` to temporarily restore the Python checkpointer.
 - Add lazy AES key rotation with versioned ciphertext envelopes and legacy-key migration.
 - 新增 `LS_APM_DATADOG_USE_EXTERNAL_AGENT`，用于将 Datadog traces 发送到现有的 Datadog Agent（sidecar 或主机），而不是内嵌 agent
+- 新增 `CORE_LOG_FILE`，用于将 core gRPC 应用日志镜像到文件，并支持基于 rename 的轮转。
 
 #### 修复
 - Speeds up DeltaChannel reads on Postgres for threads that existed before the channel was added and had `update_state` run under langgraph before 1.2.13.
@@ -623,6 +704,7 @@ rss: true
 - Allows redis-py 8.x in Agent Server images and user graph dependencies.
 - Replays a run's stored events in pages instead of inside Redis, so rejoining a long run no longer stalls Redis for other clients
 - 修复当 deployment 的 requirements 替换基础镜像中捆绑的包（例如 `mcp`）时，Agent Server 因仍会导入镜像版本中的陈旧编译文件而无法启动的问题。
+- 将 queue worker run metrics 初始化为零，以便 Prometheus 在抓取基线后能统计到第一个 run 结果。
 
 #### 安全
 - Store operations from graphs now reject namespace labels that are empty or contain `.`, as the HTTP store API does, so such a label can no longer read or change another namespace's items.
@@ -639,6 +721,16 @@ rss: true
 - Removes the built-in Python Postgres store; the Go store is now always used and `LANGGRAPH_STORE_BACKEND` is ignored. Custom stores and the in-memory runtime are unaffected.
 
 <Accordion title="v0.17 releases">
+<Update label="2026-12-03" tags={["agent-server"]}>
+## v0.17.10
+
+### 新功能
+- 新增 `CORE_LOG_FILE`，用于将 core gRPC 应用日志镜像到文件，并支持基于 rename 的轮转。
+
+### 修复
+- 将 queue worker run metrics 初始化为零，以便 Prometheus 在抓取基线后能统计到第一个 run 结果。
+
+</Update>
 <Update label="2026-11-30" tags={["agent-server"]}>
 ## v0.17.9
 

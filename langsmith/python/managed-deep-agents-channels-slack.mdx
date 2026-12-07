@@ -8,7 +8,7 @@ import ManagedDeepAgentsPublicBetaNote from '/snippets/python/langsmith/managed-
 
 Slack channel 让人们可以通过 app mention、私信（DM）和活跃 Slack thread 中的回复来调用 managed deep agent。Managed Deep Agents 验证 Slack 事件，把每个会话映射到一个 thread，以解析出的调用方身份运行 agent，并将响应发送回 Slack。
 
-Managed Deep Agents 会创建并配置把 Slack 连接到 deployed agent 所需的资源。在 agent 项目中添加一个 channel 声明，然后部署即可。
+Managed Deep Agents 会将 deployed agent 连接到由 LangSmith 管理或由你提供的 Slack app。在 agent 项目中添加一个 channel 声明，然后部署即可。
 
 <ManagedDeepAgentsPublicBetaNote />
 
@@ -204,9 +204,70 @@ channel = channels.slack(name="Support Bot", reactions=choose_emoji)
 
 在 deployment 上设置 `TYPESAFE_API_KEY`。要改为通过 LLM Gateway 路由，请设置 `TYPESAFE_BASE_URL=https://gateway.smith.langchain.com`，并使用 workspace 范围的 LangSmith API key，其中 `TYPESAFE_API_KEY` 存放在你 workspace 的 [provider secrets](/langsmith/llm-gateway-provider-authentication#add-a-provider-key) 中。
 
+## 显示 run 进度
+
+在 run 运行期间，Slack 会显示工作状态。启用了 Slack agent view 的 app 还会显示 Stop 按钮。选择 Stop 可取消该会话中的所有 runs。在 channel 声明中使用 `status`，可将默认的工作提示语替换为状态行或计划。
+
+LangSmith 管理的 app 已启用 agent view。对于你自己的 app，请开启 Agents & AI Apps 并添加 `assistant:write` scope，以显示 Stop 按钮。
+
+<Note>
+自定义 Slack 状态和 Stop 按钮需要 Managed Deep Agents v0.10.0 或更高版本。`status` API 为实验性功能，可能会在次版本中变更。
+</Note>
+
+传入字符串（例如 `status="is on it"`）可为整个 run 显示同一行状态。传入列表可显示计划步骤：
+
+```python channels/slack.py
+from managed_deepagents import channels
+
+channel = channels.slack(
+    status=[
+        "Read the issue",
+        {"title": "Search", "status": "in_progress"},
+        {"title": "Answer"},
+    ],
+)
+```
+
+
+
+
+每个步骤可以是一个标题字符串，或一个包含 `title` 和可选 `status` 的对象。步骤状态默认为 `pending`。支持的值包括 `pending`、`in_progress`、`complete` 和 `error`。
+
+启用了 Slack agent view 的 app 会在回复上方将自定义状态显示为计划。状态行会成为计划标题，步骤会成为任务。其他 app 会将状态行或第一个未完成的步骤显示为 thread 状态。
+
+要根据 agent 的状态更新进度，请传入函数而不是固定值。该函数会在 run 开始时、模型调用前后，以及模型或 tool 调用期间每四秒收到一次 `{"state": ...}`。它可以是同步或异步的。
+
+返回 `None` 可保持当前状态。函数抛出异常、耗时超过一秒或返回无效值时，状态也会保持不变。
+
+
+
+
+### 隐藏 run 进度
+
+<Note>
+隐藏 Slack 状态和 Stop 按钮需要 Managed Deep Agents v0.10.3 或更高版本。
+</Note>
+
+设置 `status=False` 可同时隐藏工作状态和 Stop 按钮：
+
+```python channels/slack.py
+from managed_deepagents import channels
+
+channel = channels.slack(status=False)
+```
+
+
+
+
+最终回复、错误和审批请求仍会显示。
+
 ## 部署 agent
 
-部署时，Managed Deep Agents 会根据 channel 声明在 Slack 中预置你的 agent。
+首次部署时，请为该 channel 选择 Slack app。后续部署会复用已注册的 app。
+
+<Note>
+Slack app 选择以及 `MDA_SLACK_BOT_TOKEN` 和 `MDA_SLACK_SIGNING_SECRET` 环境变量需要 Managed Deep Agents v0.10.0 或更高版本。
+</Note>
 
 <Steps>
   <Step title="部署你的 agent">
@@ -218,13 +279,24 @@ channel = channels.slack(name="Support Bot", reactions=choose_emoji)
 
 
 
-
-    Managed Deep Agents 会部署 agent，并设置它在 Slack 中显示所需的资源。
   </Step>
-  <Step title="在收到提示时授权 Slack">
-    如果你之前没有授权过 LangSmith，CLI 会显示一个 HTTPS 授权链接。打开该链接，选择 Slack workspace，并批准所请求的访问。
+  <Step title="选择 Slack app">
+    CLI 会显示适用于你的 workspace 的选项。出现的选项取决于 LangSmith 是否可以在该 workspace 中管理 app：
 
-    返回终端并按 Enter。CLI 会再次检查授权并继续预置。如果 Slack workspace 需要管理员批准，请先完成该批准再继续。
+    - **Create a new Slack app in &lt;workspace name&gt;**（已授权的 workspace）：LangSmith 会创建并管理该 app。如果出现提示，请在 Slack 中授权 LangSmith。
+    - **Create a new Slack app**（无法管理 app 时，包括没有已授权 workspace 的自托管部署）：打开生成的链接，从准备好的 manifest 创建 app。将其安装到你的 workspace，然后输入其 bot token 和 signing secret。
+    - **Use an existing Slack app**（始终可用）：按照 CLI 的设置检查清单操作，然后输入该 app 的 bot token 和 signing secret。该清单包括 event 和 interactivity URL、bot events、scopes，以及任何必需的 app 功能。
+
+    对于你自己的 app，请从 OAuth & Permissions 复制 Bot User OAuth Token，并从 Basic Information 复制 Signing Secret。Bot token 以 `xoxb-` 开头。Managed Deep Agents 会存储这些凭据，供后续部署使用。
+
+    <Warning>
+    Slack 会将 app 的 events 发送到一个 URL。为此 agent 复用现有 app 后，event 将不再投递到该 app 先前的事件接收器。
+    </Warning>
+  </Step>
+  <Step title="完成 Slack 授权或批准">
+    如果出现提示，请打开 HTTPS 授权链接，选择 Slack workspace，并批准所请求的访问。完成任何必需的 workspace 管理员批准或 app 安装。
+
+    CLI 会等待这些操作并自动继续。你无需按 Enter。它最多等待一小时；如果你停止它或它超时，请完成操作并重新运行 `mda deploy`。
   </Step>
   <Step title="在 Slack 中使用 agent">
     首次部署后，你的 agent 会在 Slack 中向你发送一条私信。回复该消息即可启动 agent run。最终响应会出现在 Slack 会话中。
@@ -235,9 +307,17 @@ channel = channels.slack(name="Support Bot", reactions=choose_emoji)
 Slack 中的人工介入请求只支持 `approve` 和 `reject` 两种 [decision types](/langsmith/python/managed-deep-agents-tools#human-in-the-loop)。
 </Note>
 
-如果 Slack 已授权，部署会完成，而不会出现授权提示。
+已授权的 workspace 会跳过 Slack 授权步骤，但首次交互式部署仍会询问要使用哪个 Slack app。
 
-在 Slack channel 声明中更改 agent 的 name、description、icon 或 background color 后，请重新部署 agent，以将更改应用到 Slack。
+对于 LangSmith 管理的 app，在 channel 声明中更改其 name、description、icon 或 background color 后，请重新部署。对于你自己的 app，请在 Slack 中更新其设置。
+
+### 无需交互提示进行部署
+
+对于使用你自己的 Slack app 的新 channel，请在部署 shell 或项目 `.env` 中同时设置 `MDA_SLACK_BOT_TOKEN` 和 `MDA_SLACK_SIGNING_SECRET`。这些值会替代 app 选择和凭据提示。请使用已安装 app 的 bot token 和 signing secret，而不是 user token。
+
+这些是仅用于 CLI 的变量。CLI 会将凭据传给 LangSmith 存储，而不会将其包含在已部署 agent 的环境中。请将它们保存在 CI secret store 或未提交的 `.env` 文件中。
+
+如果没有这些变量，新的非交互式部署只有在 Slack 授权已完成时，才能使用 LangSmith 管理的 app。请以交互方式运行一次 `mda deploy` 完成授权，或提供你自己的 app 凭据。在没有 app 管理功能的自托管实例上，请提供你自己的 app。
 
 ## 与 Slack 交换文件
 

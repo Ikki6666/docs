@@ -10,7 +10,7 @@ Sandbox 为 managed deep agent 提供一个隔离的文件系统和 shell，用�
 
 <ManagedDeepAgentsPublicBetaNote />
 
-将 sandbox 声明放在 `sandbox/` 下。只有当你要预置 snapshot 时，才添加 `sandbox/setup.sh`：
+将 sandbox 声明放在 `sandbox/` 下。要预置 snapshot，请添加 `sandbox/setup.sh`，或[从 `sandbox/Dockerfile` 构建](#build-from-a-dockerfile)。只能使用其中一种文件。
 
 ```text
 my-agent/
@@ -33,7 +33,7 @@ my-agent/
 
 `mda init` 不会创建 `setup.sh`。如果 snapshot 需要安装 package、克隆代码树或以其他方式修改镜像，请自行添加该文件。
 
-Managed Deep Agents 使用 [LangSmith Sandboxes](/langsmith/sandboxes) 作为该 backend。复用方式始终是每个 durable thread 一个 sandbox。
+Managed Deep Agents 使用 [LangSmith Sandboxes](/langsmith/sandboxes) 作为该 backend。复用以 thread 为范围。Thread 绑定到 sandbox 后，Managed Deep Agents 不会替换它。如果该 sandbox 被删除或被外部替换，后续 sandbox 操作会以 `SandboxMissingError` 失败。请为新工作区启动新 thread。
 
 使用 `define_sandbox` 声明 sandbox：
 
@@ -53,6 +53,53 @@ sandbox = define_sandbox(
 
 
 
+
+## 为每次 run 解析选项
+
+Sandbox resolver 会根据当前 run 的 runtime 选择创建选项和 proxy 配置。当多个 run 共享一个已编译的 graph，但需要不同的 sandbox 资源时，请使用它。
+
+<Note>
+Sandbox `resolve` 需要 `managed-deepagents>=0.10.7`。
+</Note>
+
+Managed Deep Agents 会在 run 首次使用 sandbox 时调用 `resolve`，其中也包括为判断是否提供 `execute` 而进行的首次模型调用。它会在该 run 内缓存结果，而不是缓存在已编译的 graph 中。检查 schema 和 state 时不会调用 resolver。只有某个操作需要 sandbox 时，sandbox 本身才会打开。
+
+下面的示例会在 run context 设置 `large` 时增加资源。否则，它会保留声明的选项。请在 agent 的 [context schema](/langsmith/python/managed-deep-agents-agent-definition#select-configuration-per-run) 中声明 `large`。
+
+```python sandbox/__init__.py
+from managed_deepagents import ManagedServerRuntime, define_sandbox
+
+
+def resolve_sandbox(runtime: ManagedServerRuntime):
+    execution = runtime.execution_runtime
+    context = execution.context if execution is not None else None
+    if context is not None and context.get("large"):
+        return define_sandbox(vcpus=8, mem_bytes=16 * 1024**3)
+    return define_sandbox()
+
+
+sandbox = define_sandbox(
+    idle_ttl_seconds=600,
+    default_timeout=600,
+    resolve=resolve_sandbox,
+)
+```
+
+
+
+
+Resolver 会收到与 [agent factory](/langsmith/python/managed-deep-agents-agent-definition#select-configuration-per-run) 相同的 runtime，包括当前 run 的 context 和 channel。它必须是同步的。请返回 sandbox 定义，而不是普通选项对象。
+
+返回 `None` 可为该 run 禁用 sandbox。请在声明用的 `define_sandbox` 上设置 `default_timeout` 和 `api_key`，而不是在返回的定义上设置。返回的 `proxy_config` 会替换已声明的 proxy 配置，而不是合并其规则。
+
+
+
+
+其他返回的选项会按键覆盖已声明的选项。返回的定义不能声明另一个 `resolve`，也不能向其 proxy 添加用户级 connection 引用。请将这些引用保留在外层声明中。当 resolver 禁用 sandbox 时，模型没有 `execute` tool，文件系统操作会改用 run state。
+
+创建选项不会调整 thread 现有 sandbox 的规格，也不会替换它。当后续 runs 选择不同资源时，Managed Deep Agents 会复用现有 sandbox 并记录一条警告。要使用新的创建选项，请启动新 thread。更改挂载会选择一个单独的 sandbox 绑定。
+
+当项目包含 `sandbox/setup.sh` 时，返回的 bake base 必须与声明的 base 匹配。省略 bake base 会使用已 bake 的 recipe snapshot。不同的 base 会导致 run 失败，而不是跳过 setup 脚本。
 
 ## 配置 sandbox proxy
 
@@ -134,6 +181,63 @@ mkdir -p /workspace
 deploy 转发的项目 `.env` 值在 `setup.sh` 运行时可用作环境变量，例如用于克隆私有仓库的 token。克隆 snapshot 的 thread sandbox 不会继承这些变量。在 `setup.sh` 运行期间，不要把 secret 写入文件系统；磁盘上的任何内容都会成为每个 thread 镜像的一部分。
 
 编辑 `setup.sh` 并重新部署不会清空已上线 thread 上的 `/workspace`。这些实例会保留它们已有的文件。新 thread 会克隆新的 snapshot。
+
+## 从 Dockerfile 构建 {#build-from-a-dockerfile}
+
+`sandbox/Dockerfile` 会构建新 thread sandbox 使用的 snapshot。当你需要 Docker 构建步骤或将文件复制到镜像中时，请使用它而不是 `setup.sh`。
+
+<Note>
+Sandbox Dockerfile 构建功能与私有 `FROM` 镜像需要 Managed Deep Agents CLI v0.10.7 或更高版本。下方声明请使用 `managed-deepagents>=0.10.7`。
+</Note>
+
+保留 sandbox 声明并添加 Dockerfile：
+
+```dockerfile sandbox/Dockerfile
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y jq
+RUN mkdir -p /workspace
+```
+
+运行 `mda deploy` 或 `mda dev` 来构建 recipe。Managed Deep Agents 会将 `sandbox/` build context 上传到临时 LangSmith builder，构建镜像并生成 snapshot。你不需要本地 Docker daemon，也不需要 registry 来发布构建出的镜像。
+
+Dockerfile 就是完整的 recipe。它不能与 `sandbox/setup.sh` 或显式的 snapshot、Docker 镜像 bake base 共存。请将 setup 命令放在 `RUN` 指令中，并使用 `FROM` 选择 base。
+
+### 准备 build context
+
+`COPY` 和 `ADD` 路径相对于 `sandbox/`，而不是项目根目录。请将所需文件放在该目录下。
+
+- **忽略文件**：使用 `sandbox/.dockerignore` 将文件排除在上传内容和 recipe digest 之外。如果存在 `sandbox/Dockerfile.dockerignore`，则优先使用它。
+- **环境文件**：Managed Deep Agents 会将 `.env` 文件和所选环境文件排除在上传内容之外。不要将其他 secrets 放入 build context 或 Dockerfile。
+- **上传大小**：build context 文件内容的默认上限为 200 MiB。设置 `MDA_SANDBOX_MAX_UPLOAD_MB` 可以按整数 MiB 更改该上限。
+- **文件系统容量**：如果在 Python 中设置 `fs_capacity_bytes`，或在 TypeScript 中设置 `fsCapacityBytes`，请使用整数字面量或顶层常量。该值决定构建出的 snapshot 大小。
+
+更改所含文件的内容、路径或可执行位会更改 recipe digest 并触发重新构建。未更改的 recipe 会复用其 snapshot。重新部署不会替换已绑定到现有 threads 的 sandboxes。
+
+### 拉取私有基础镜像
+
+`registry` 声明会为私有 `FROM` 镜像的拉取进行身份验证。请在 Dockerfile 中设置 base，而不是在 sandbox 声明中设置：
+
+```dockerfile sandbox/Dockerfile
+FROM ghcr.io/acme/agent-base:1
+RUN mkdir -p /workspace
+```
+
+```python sandbox/__init__.py
+from managed_deepagents import define_sandbox
+
+sandbox = define_sandbox(
+    registry={
+        "url": "ghcr.io",
+        "username": "octocat",
+        "password_env": "GHCR_TOKEN",
+    },
+)
+```
+
+
+
+
+将 `GHCR_TOKEN` 放入项目 `.env` 或进程环境。Managed Deep Agents 会将凭据发送到临时 builder 的 Docker 配置中，而不是作为 build argument 或命令行值。它会在构建后删除该 builder。该凭据不会成为导出镜像的一部分，也不会转发给运行中的 Agent Server。Dockerfile 构建不会创建 deployment 拥有的 Host registry。
 
 ## 选择 bake base
 
