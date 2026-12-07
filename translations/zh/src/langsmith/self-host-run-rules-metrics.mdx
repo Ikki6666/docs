@@ -1,0 +1,209 @@
+---
+title: 自动化规则关键指标
+sidebarTitle: 关键指标
+description: 在自托管 LangSmith 上需要监控的自动化规则指标、它们测量什么，以及如何使用它们。
+---
+
+`queue` 部署负责运行[自动化规则](/langsmith/rules)。要启用其 Prometheus 端点，请在 Helm 值 `queue.deployment.extraEnv` 中将 `SAQ_METRICS_PORT` 设置为一个正数端口，例如 `9090`。默认值为 `0`，表示禁用该端点。Helm chart 不会为 `queue` 创建 Service，因此请配置 collector 直接在该端口上抓取 `queue` pods 的 `/metrics`。
+
+后端 API 在其自己的 `/metrics` 上提供三个队列深度 gauge。有关后端端点以及常规导出配置，请参见[将 LangSmith telemetry 导出到你的可观测性后端](/langsmith/export-backend)。
+
+名称与 `/metrics` 上显示的一致。如果你的 collector 添加了 namespace 或前缀，请相应调整。[telemetry 指标列表](/langsmith/self-host-telemetry-metrics)列出了相同的指标，但带有 `self_hosted_` 前缀，也就是你的实例导出给 LangChain 的名称。
+
+有关带标签页的 Datadog 和 Grafana 仪表板及其采集要求，请参见[使用 Datadog 或 Grafana 监控自托管 LangSmith](/langsmith/self-host-observability-dashboards)。
+
+<Note>
+本页涵盖规则 worker 发出的指标。还应从你的基础设施监控中监控以下信号：
+
+- Kubernetes：OOM kills、容器重启，以及 `queue` pods 对照 limits 的 CPU 和内存。
+- Redis：对照其 limit 的内存用量，以及被驱逐的键。规则队列和被跳过规则的 bookmark 存储在 Redis 中。
+</Note>
+
+## 调度器 {#scheduler}
+
+调度器每分钟为每个到期的规则窗口入队一个作业。三个 `langsmith_saq_queue_*` gauge 统计这些作业，它们由后端 API 提供，而不是 `queue` 部署。每个后端 pod 都会报告整个队列的相同值。
+
+| 指标 | 描述 |
+|---|---|
+| [`langsmith_run_rules_bookmark_write_failures_total`](#langsmith_run_rules_bookmark_write_failures_total) | 写入被跳过规则的 bookmark 时失败的 Redis pipeline。 |
+| [`langsmith_saq_queue_queued`](#langsmith_saq_queue_queued) | 等待 worker 的规则作业。 |
+| [`langsmith_saq_queue_active`](#langsmith_saq_queue_active) | worker 当前正在运行的规则作业。 |
+| [`langsmith_saq_queue_scheduled`](#langsmith_saq_queue_scheduled) | 已调度到稍后时间运行的规则作业。 |
+
+### `langsmith_run_rules_bookmark_write_failures_total`
+
+*Counter*
+
+写入被跳过规则的 bookmark 时失败的 Redis pipeline。失败后，调度器会改为将该批次以及本次 tick 剩余的 bookmark 写入 PostgreSQL，因此规则进度得以保留。该 counter 每个调度器 tick 最多增加 1。非零速率表明 Redis 存在问题，并会带来额外的 PostgreSQL 写入。
+
+查询：使用速率，跨 pods 求和。
+
+### `langsmith_saq_queue_queued`
+
+*Gauge*
+
+等待 worker 的规则作业。在流量稳定时持续增长，是规则 worker 跟不上的第一个信号。请用 `langsmith_run_rules_window_lag_seconds` 确认，然后增加 `queue` 副本。
+
+查询：按 `queue_name="rules"` 过滤。跨 pods 取 max，而不是 sum。
+
+### `langsmith_saq_queue_active`
+
+*Gauge*
+
+worker 当前正在运行的规则作业。
+
+查询：按 `queue_name="rules"` 过滤。跨 pods 取 max，而不是 sum。
+
+### `langsmith_saq_queue_scheduled`
+
+*Gauge*
+
+已调度到稍后时间运行的规则作业。
+
+查询：按 `queue_name="rules"` 过滤。跨 pods 取 max，而不是 sum。
+
+## Worker {#worker}
+
+一次尝试就是一个作业，它将规则应用于一个窗口的部分或全部内容。一个窗口可能需要多个作业，每次重试都会计为一次单独的尝试。下面的指标跟踪一次尝试，从窗口滞后和 unit 取用延迟，到动作结果和整体结果。`applier_*` 指标描述每次尝试期间运行的动作。关于每项指标声明哪些 label，请参见[标签](#labels)。
+
+| 指标 | 描述 |
+|---|---|
+| [`langsmith_run_rules_window_lag_seconds`](#langsmith_run_rules_window_lag_seconds) | 从窗口结束到实时尝试开始之间的时间。 |
+| [`langsmith_run_rules_run_pickup_latency_seconds`](#langsmith_run_rules_run_pickup_latency_seconds) | 从 run、thread 或 trajectory 变得符合条件，到规则将其取走之间的时间。 |
+| [`langsmith_run_rules_applier_runs_processed_total`](#langsmith_run_rules_applier_runs_processed_total) | 按动作统计，它收到了多少个 unit。 |
+| [`langsmith_run_rules_applier_run_outcomes_total`](#langsmith_run_rules_applier_run_outcomes_total) | 按动作统计，每个返回结果的 unit 计一次，并按成功或错误拆分。 |
+| [`langsmith_run_rules_applier_results_total`](#langsmith_run_rules_applier_results_total) | 每次尝试期间运行的每个动作计一次，并使用该动作的 result 作为 label。 |
+| [`langsmith_run_rules_applier_duration_seconds`](#langsmith_run_rules_applier_duration_seconds) | 一次尝试中一个动作的耗时。 |
+| [`langsmith_run_rules_apply_run_rule_results_total`](#langsmith_run_rules_apply_run_rule_results_total) | 每次尝试计一次，并使用其结果作为 label。 |
+| [`langsmith_run_rules_apply_run_rule_duration_seconds`](#langsmith_run_rules_apply_run_rule_duration_seconds) | 一次尝试的耗时，从作业开始到得出结果。 |
+
+### `langsmith_run_rules_window_lag_seconds`
+
+*Histogram*
+
+从窗口结束到实时尝试开始之间的时间。规则在暂停后追赶时，可能会落后数小时，但并不表示卡住。如果流量稳定时延迟上升，说明规则正在落后。不包含回填。
+
+查询：最高 bucket 为 86400 s。跨 pods 取 max。
+
+### `langsmith_run_rules_run_pickup_latency_seconds`
+
+*Histogram*
+
+从 run、thread 或 trajectory 变得符合条件，到规则将其取走之间的时间。对于 thread 或 trajectory，不包含项目的空闲窗口。不包含回填。
+
+查询：最高 bucket 为 86400 s。按 `unit_kind` 和 `source` 拆分，以找出慢的动作类型。
+
+### `langsmith_run_rules_applier_runs_processed_total`
+
+*Counter*
+
+按动作统计，它收到了多少个 unit。一个 unit 是一个 run、一个 thread 或一条 trajectory，具体由规则的 `unit_kind` 决定。一条规则有两个动作、处理 50 个 unit 时，会增加 100。
+
+查询：使用速率，跨 pods 求和。按 `source` 拆分，以查看哪种动作类型在做这些工作。
+
+### `langsmith_run_rules_applier_run_outcomes_total`
+
+*Counter*
+
+按动作统计，每个返回结果的 unit 计一次，并按成功或错误拆分。一个动作可能收到一个 unit，但没有为它返回 outcome。`result="error"` 表示该动作针对该 unit 报告了错误。该指标不会指出原因。`outcome` label 的值与该指标上的 `result` 相同。
+
+查询：使用速率，跨 pods 求和。按 `source` 和 `result` 拆分。
+
+### `langsmith_run_rules_applier_results_total`
+
+*Counter*
+
+每次尝试期间运行的每个动作计一次，并使用其 `result` 作为 label：`success`、`error` 或 `skipped`。如果一次尝试同时运行 evaluator 和 webhook，会增加两个计数，每个动作各一个。重试会为每个再次运行的动作增加一个计数。`result="error"` 表示该动作在本次尝试期间失败。按 `source` 统计 `result="success"` 的占比，就是该动作类型的成功率。
+
+查询：使用速率，跨 pods 求和。按 `source` 和 `result` 拆分。
+
+### `langsmith_run_rules_applier_duration_seconds`
+
+*Histogram*
+
+一次尝试中一个动作的耗时。某个 `source` 的耗时上升，说明该动作的模型或端点有问题。所有动作类型的耗时都上升，说明容量不足。
+
+查询：最高 bucket 为 600 s。按 `source` 拆分。
+
+### `langsmith_run_rules_apply_run_rule_results_total`
+
+*Counter*
+
+每次尝试计一次，并使用其结果作为 label：`success`、`skipped` 或 `error`。窗口的每次重试都会再增加一个计数。如果有 run 到达但速率为零，说明 worker 没有记录尝试。在 `result="error"` 时，`fault="user"` 表示你需要采取行动，例如修复规则配置或提高工作区用量限制；`fault="system"` 表示 LangSmith 存在问题。LangSmith 可以在 `transient_error` 后重试窗口，但不能在 `permanent_error` 后重试。
+
+查询：使用速率，跨 pods 求和。按 `result` 拆分；对于错误，再按 `error_type` 和 `fault` 拆分。按 `pointer_type="live"` 过滤，以排除回填。
+
+### `langsmith_run_rules_apply_run_rule_duration_seconds`
+
+*Histogram*
+
+一次尝试的耗时，从作业开始到得出结果。耗时上升可能表示容量问题或依赖项缓慢。要比较动作类型，请改用 `langsmith_run_rules_applier_duration_seconds`。
+
+查询：最高 bucket 为 600 s，因此百分位数不会显示更长的尝试。按 `result` 拆分。
+
+## 特定的 applier 类型 {#specific-applier-types}
+
+只有自定义代码 evaluator 会记录自己的指标。其他动作类型由上面的 `applier_*` 指标覆盖。
+
+| 指标 | 描述 |
+|---|---|
+| [`langsmith_run_rules_code_evaluator_missing_at_dispatch_total`](#langsmith_run_rules_code_evaluator_missing_at_dispatch_total) | 到达派发阶段时缺少代码的代码 evaluator 规则。 |
+| [`langsmith_run_rules_code_evaluator_feedback_truncated_total`](#langsmith_run_rules_code_evaluator_feedback_truncated_total) | feedback 获取达到行数上限的代码 evaluator 应用。 |
+| [`langsmith_run_rules_code_evaluator_result_failures_total`](#langsmith_run_rules_code_evaluator_result_failures_total) | 未成功的代码 evaluator 结果。 |
+
+### `langsmith_run_rules_code_evaluator_missing_at_dispatch_total`
+
+*Counter*
+
+到达派发阶段时缺少代码的代码 evaluator 规则。`result="error"` 表示该规则的 evaluator 没有代码。`result="success"` 表示代码加载较晚。
+
+查询：使用速率，跨 pods 求和。
+
+### `langsmith_run_rules_code_evaluator_feedback_truncated_total`
+
+*Counter*
+
+代码 evaluator 的应用中，feedback 获取达到行数上限，导致部分 feedback 未包含在 evaluator payload 中。
+
+查询：使用速率，跨 pods 求和。
+
+### `langsmith_run_rules_code_evaluator_result_failures_total`
+
+*Counter*
+
+未成功的代码 evaluator 结果，例如沙箱超时，这些结果会作为 error feedback 而不是分数写入。
+
+查询：使用速率，跨 pods 求和。按 `status` 拆分。
+
+## 标签 {#labels}
+
+**Worker** 表中的所有指标以及 `langsmith_run_rules_code_evaluator_missing_at_dispatch_total` 都声明 `source`、`unit_kind`、`pointer_type` 和 `rule_owner`。其他 label 取决于指标。下面的名称省略了 `langsmith_run_rules_` 前缀：
+
+- `apply_run_rule_*`、`applier_results_total`、`applier_duration_seconds` 和 `code_evaluator_missing_at_dispatch_total` 还声明 `result`、`error_type` 和 `fault`。
+- `applier_run_outcomes_total` 还声明 `result` 和 `outcome`。
+- `window_lag_seconds`、`run_pickup_latency_seconds` 和 `applier_runs_processed_total` 不声明其他 label。
+
+`bookmark_write_failures_total` 和 `code_evaluator_feedback_truncated_total` 没有 label。`code_evaluator_result_failures_total` 只有 `status`。队列深度 gauge 使用 `queue_name` 标识队列。
+
+| Label | 值 |
+|---|---|
+| `source` | 在 `window_lag_seconds` 上为 `orchestration`。在 `apply_run_rule_*` 上，成功和跳过的尝试以及动作之外的错误为 `orchestration`。由动作引发的错误会携带该动作的 applier 类，用量限制错误会携带 `usage_limit`。在 `run_pickup_latency_seconds` 和 `applier_*` 上，值为动作的 applier 类：`OnlineEvaluatorRuleApplier`、`TrajectoryEvaluatorRuleApplier`、`CustomCodeRuleApplier`、`SandboxCodeRuleApplier`、`WebhookRuleApplier`、`AddToDatasetRuleApplier`、`AddToAnnotationQueueRuleApplier`、`AlertRuleApplier` 或 `ExtendOnlyRuleApplier`。在 `code_evaluator_missing_at_dispatch_total` 上，为 `CustomCodeRuleApplier` 或 `SandboxCodeRuleApplier`。 |
+| `result` | `success`、`skipped` 或 `error`。在 `apply_run_rule_*` 上，这是尝试结果。在 `applier_results_total` 和 `applier_duration_seconds` 上，这是动作结果。 |
+| `outcome` | 在 `applier_run_outcomes_total` 上，表示每个 unit 的结果。它与该指标上的 `result` 相同。 |
+| `status` | 在 `code_evaluator_result_failures_total` 上，表示代码 evaluator 的结果状态。 |
+| `error_type` | `permanent_error`、`transient_error` 或 `usage_limit_error`。成功和跳过结果时为空。在 `applier_*` 上，动作报告 `result="error"` 但未抛出异常时也为空。 |
+| `fault` | 需要你采取行动时为 `user`，例如处理规则配置或工作区用量限制。LangSmith 问题为 `system`。只要 `error_type` 为空，该值就为空。 |
+| `unit_kind` | `run`、`thread` 或 `trajectory`。 |
+| `pointer_type` | `live` 或 `backfill`。在规则窗口之外为空，例如 playground evaluation。backfill 是对过去 traces 的一次性追赶处理。读取实时健康状况时请将其过滤掉。 |
+| `rule_owner` | 除非 LangSmith 代你创建了规则，否则为 `unspecified`。 |
+
+Histogram 会以 Prometheus bucket 导出。如果你的 collector 将它们转换为 distribution，例如 Datadog OpenMetrics check 所做的那样，请从 distribution 而不是 `_bucket` 序列查询百分位数。
+
+## 术语 {#terms}
+
+| 术语 | 含义 |
+|---|---|
+| 尝试 | 一次作业，将规则应用于一个由 runs、threads 或 trajectories 组成的窗口的部分或全部内容。每次重试都计为一次单独的尝试。 |
+| 动作 | 规则对窗口中匹配的 unit 执行的操作，例如 evaluator 或 webhook。在动作指标上，`source` 携带 applier 类。 |
+| Unit | 规则处理的一个 run、一个 thread 或一条 trajectory。`unit_kind` label 指明是哪一种。 |
+| 回填 | 对过去 traces 的一次性追赶处理。仅当创建规则并设置回填开始日期时才会启动。 |

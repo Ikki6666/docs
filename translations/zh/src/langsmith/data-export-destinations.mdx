@@ -315,12 +315,12 @@ curl --request PATCH \
 
 ## 使用 AWS IAM 角色认证
 
-AWS IAM 角色扮演让 GCP 托管的 LangSmith SaaS 无需存储静态 AWS 凭证即可导出到 S3。配置一个信任你生产区域的 LangSmith service accounts 的 AWS 角色，然后在创建或更新 destination 时提供其 ARN。
+AWS IAM 角色扮演让 GCP 托管的 LangSmith SaaS，以及 [BYOC](/langsmith/byoc) 的 AWS 和 GCP data plane，无需存储静态 AWS 凭证即可导出到 S3。配置一个信任 LangSmith 的 AWS 角色，然后在创建或更新 destination 时提供其 ARN。
 
 传入 `aws_role_arn` 而不是 `credentials` 即可使用 IAM 角色扮演。
 
 <Note>
-IAM 角色扮演仅在 GCP 托管的 LangSmith SaaS 上可用。AWS 托管的 SaaS 和自托管部署不支持。
+IAM 角色扮演适用于 GCP 托管的 LangSmith SaaS，以及 BYOC 的 AWS 和 GCP data plane。它不适用于 AWS 托管的 SaaS、BYOC Azure data plane 或自托管部署。在 BYOC 上，该角色需要使用不同的信任策略。请参见 [BYOC 上的 IAM 角色](#iam-role-on-byoc)。
 </Note>
 
 ### 创建 AWS 角色
@@ -446,6 +446,88 @@ resource "aws_iam_role" "langsmith_bulk_export" {
 </CodeGroup>
 
 可选权限请参见 [AWS S3 权限](#aws-s3-permissions)。
+
+### BYOC 上的 IAM 角色 {#iam-role-on-byoc}
+
+在 [BYOC](/langsmith/byoc) data plane 上，由你的 data plane 自身身份扮演你的角色，LangSmith 的 service accounts 不会扮演该角色。为角色授予与上文相同的 S3 权限，然后针对 data plane 所在云设置信任策略。
+
+#### AWS data plane
+
+data plane 的 workload role 会扮演你的角色。它只能扮演带有 `LangSmithBulkExport=true` 标签的角色，并且必须使用 external ID。LangSmith 会将你的工作区 ID 作为 external ID 发送。会话持续一小时，LangSmith 会自动续期。
+
+如果你的 data plane 使用[自带 IAM](/langsmith/byoc-byoiam-aws)，请将 [`byoiam` Terraform module](https://github.com/langchain-ai/terraform/tree/main/modules/byoc/aws/byoiam) 升级到最新版本并重新应用。早期版本不允许 workload role 扮演 bulk export 角色。
+
+设置步骤：
+
+1. 为角色添加 `LangSmithBulkExport` 标签，并将其值设为 `true`。
+1. 在 data plane 的 AWS 账户中找到 workload role 的 ARN：
+    - **LangSmith 托管的 IAM：** `<data-plane-prefix>-smith-workload-iam-role`，例如 `prod-1a2b3c4d-smith-workload-iam-role`。其他角色（例如 `<data-plane-prefix>-playground-smith-workload-iam-role`）服务于其他工作负载。
+    - **自带 IAM：** `byoc-smith-workload-iam-role`，除非你重命名了它。
+1. 添加信任策略，允许 workload role 扮演你的角色，并将你的 LangSmith 工作区 ID 用作 external ID：
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "<workload-role-arn>"
+      },
+      "Action": "sts:AssumeRole",
+      "Condition": {
+        "StringEquals": {
+          "sts:ExternalId": "<your-langsmith-workspace-id>"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "<workload-role-arn>"
+      },
+      "Action": "sts:TagSession"
+    }
+  ]
+}
+```
+
+<Warning>
+由于 workload role 会为其会话添加标签，策略还必须在一条不带 `sts:ExternalId` 条件的单独 statement 中允许 `sts:TagSession`。如果没有这条 statement，AWS 会拒绝角色扮演。
+</Warning>
+
+#### GCP data plane
+
+data plane 的 app service account 会像在 GCP 托管的 SaaS 上一样，通过 web identity federation 扮演你的角色。信任策略使用该 service account 的唯一 ID，而不是 LangSmith 的 subject ID。app service account 为 `lsa-<suffix>@<project-id>.iam.gserviceaccount.com`；如果你使用自带 IAM，则为 `langsmith-workload@<project-id>.iam.gserviceaccount.com`。
+
+1. 获取该 service account 的唯一 ID：
+
+    ```bash
+    gcloud iam service-accounts describe <app-service-account-email> --format='value(uniqueId)'
+    ```
+
+1. 添加信任策略，允许来自该 ID 的 web identity federation：
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "Federated": "accounts.google.com" },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "accounts.google.com:oaud": "langsmith-bulk-export",
+          "accounts.google.com:sub": "<app-service-account-unique-id>"
+        }
+      }
+    }
+  ]
+}
+```
+
+该角色的最长会话时长必须为 12 小时。
 
 ## 切换认证模式
 

@@ -14,7 +14,7 @@ Revision 将应用的一个版本部署到 LangSmith Cloud 上已有的 Agent Se
   <Tab title="LangSmith UI">
     在 [LangSmith UI](https://smith.langchain.com) 中，选择 **Agent Servers**，然后选择一个 Agent Server。
 
-    1. 在 **Agent Server** 视图的右上角，选择 **+ New Revision**。
+    1. 在 **Details** 下方的 **Revisions** 区域中，选择 **+ New Revision**。
     1. 在 **New Revision** 模态框中，指定 [API configuration file](/langsmith/cli#configuration-file) 的完整路径，包括文件名。例如，如果文件位于 repository 根目录，请输入 `langgraph.json`。
     1. 选择是否让该 Agent Server 可以通过 [Studio](/langsmith/studio) 共享。
     1. 添加、移除或更新 environment variables 和 secrets。该表单不会显示已存储的值。将某项保留为 **Unchanged** 即可保留原有值，或输入新值以替换它。更多信息请参阅 [Environment variables](/langsmith/env-var-cloud)。
@@ -44,6 +44,40 @@ Revision 将应用的一个版本部署到 LangSmith Cloud 上已有的 Agent Se
     </Note>
   </Tab>
 </Tabs>
+
+## 更新有活跃 run 的 Agent Server {#update-an-agent-server-with-active-runs}
+
+更新会让活跃的后台 run 有时间在旧 revision 关闭前停止。你不需要等到每个 run 都完成后才创建 revision。
+
+新 revision 进入健康状态后，LangSmith 会向旧 revision 发送 shutdown 信号。shutdown 宽限期默认为 `180` 秒。配置 [`BG_JOB_SHUTDOWN_GRACE_PERIOD_SECS`](/langsmith/env-var-cloud#bg_job_shutdown_grace_period_secs) 可为较长的 run 留出更多时间。在 LangSmith Cloud 上，pod 终止宽限期上限为一小时。LangSmith 会从这一小时中预留一部分用于 shutdown 清理，因此 worker 可用于 drain 的时间不足一小时。
+
+### 从 checkpoint 恢复已 drain 的 run
+
+启用 drained-run 恢复后，旧 revision 会要求符合条件的 run 在下一个 superstep 边界停止。run 必须先完成第一步才能 drain，因此如果某个 run 的第一步超过了宽限期，它会被取消：
+
+- **已 drain 的 run**：每个 run 会回到 `pending`。下一个可用的 worker 会从该 run 的最新 checkpoint 恢复，而不会重复已 checkpoint 的工作。一次 drain 会计入 [`BG_JOB_MAX_DRAINS`](/langsmith/env-var-cloud#bg_job_max_drains) 设置的每个 run 上限，该上限默认为 `50`。它不会计入 [`BG_JOB_MAX_RETRIES`](/langsmith/env-var-cloud#bg_job_max_retries)。
+- **宽限期结束时仍在步骤中运行的 run**：服务器会取消这些 run，并将它们返回 `pending` 以便重试。如果某个 Python run 写入了 thread 的最新 checkpoint，worker 会使用该 checkpoint 恢复，而不会重新发送原始 input 或 command。
+
+<Note>
+drained-run 恢复需要基于 Postgres 的 deployment，并且要求 `langgraph>=1.2.15`。首个支持该功能的稳定版本是 Agent Server v0.17.0，由 [`FF_RESUME_DRAINED_RUNS`](/langsmith/env-var-cloud#ff_resume_drained_runs) flag 控制。在 v0.17.0 到 v0.19.x 中，将该 flag 设置为 `true` 即可启用。从 v0.20.0rc1 开始，该功能默认开启。
+</Note>
+
+在 shutdown 时，服务器会让 JavaScript run 和无状态 run 在宽限期内完成，而不是请求 drain。无状态 run 没有可用于恢复的 checkpoint。
+
+关于 graph 代码如何响应 drain 请求，请参阅 [Graceful shutdown](/oss/langgraph/fault-tolerance#graceful-shutdown)。
+
+### 未启用 drained-run 恢复时重试 run
+
+未启用 drained-run 恢复时，旧 worker 会在宽限期内等待活跃 run 完成：
+
+- **在宽限期内完成的 run**：在旧 revision 上完成。
+- **超过宽限期的 run**：服务器会取消这些 run，并将它们返回 `pending` 以便重试。worker 会再次发送原始 input 或 command，但如果 Python graph 从同一 run 加载 checkpoint，仍可恢复。没有可恢复的 checkpoint 时，重试可能会重复之前的工作。`BG_JOB_MAX_RETRIES` 限制总尝试次数（包括第一次），默认为 `3`。
+
+### 发布最佳实践
+
+- **保持 checkpoint 与新代码兼容。** 恢复的 run 可能会在新 revision 上执行。保留现有 checkpoint 仍引用的 node 名称和 state 字段。关于安全更改 graph 和 state 的模式，请参阅 [LangGraph backward compatibility](/oss/langgraph/backward-compatibility)。
+- **让外部副作用具备幂等性。** 最后一个 checkpoint 之后的工作可能会再次运行。例如，使用[稳定的幂等键](/oss/langgraph/fault-tolerance#protect-side-effects-with-an-idempotency-key)来避免重复的外部写入。
+- **根据工作负载设置 shutdown 宽限期。** 启用 draining 时，应给出预期最长的 [superstep](/oss/langgraph/graph-api#graphs) 完成时间，包括 node 重试。如果长 node 经常超过宽限期，请将其拆分为更短的步骤。在代码发布前，请在正在运行的 revision 上设置宽限期。仅在即将部署的 revision 上更改宽限期不会延长旧 worker 的宽限期。
 
 ## 中断 revision
 
