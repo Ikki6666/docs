@@ -1,15 +1,97 @@
 ---
 title: 删除组织
 sidebarTitle: 删除组织
+description: 使用 LangSmith API 从自托管 LangSmith 实例中删除组织及其所有数据。
 ---
 
-LangSmith UI 目前不支持从 self-hosted LangSmith 实例中删除单独的组织。不过，可以通过直接从 ClickHouse 的所有物化视图，除了 runs_history 视图，以及 runs 和 feedbacks 表中移除所有 traces，然后再从 Postgres 的 tenants 表中删除该 Organization 来完成。
+在自托管 LangSmith 上，实例管理员可以使用 LangSmith API 删除组织及其所有数据。删除在后台运行，且无法撤销。
 
-下面这个命令会把 Organization ID 作为参数传入。
+<Note>
+通过 API 删除组织需要 0.18 系列中的 Helm chart 版本 0.18.15 或更高版本。0.19.0 发布候选版本尚不包含此功能。在更早的版本上，请使用[删除脚本](#delete-an-organization-on-earlier-versions)。
+</Note>
 
-### 前置条件
+## 前置条件 {#prerequisites}
 
-请确保你已经准备好以下工具或信息。
+- 你的邮箱列在 Helm values 的 `config.superAdmins` 中：
+
+  ```yaml
+  config:
+    superAdmins:
+      - admin@example.com
+  ```
+
+- 你是自己组织中的 [Organization Admin](/langsmith/rbac#organization-admin) 或 [Organization Operator](/langsmith/rbac#organization-operator)。
+- 你拥有来自你组织的[个人访问令牌（PAT）](/langsmith/create-account-api-key)。不接受服务密钥。
+
+## 查找组织 ID
+
+使用 PAT 列出实例上的每个组织：
+
+```bash
+curl "https://<your-langsmith-host>/api/v1/orgs?include_all=true" \
+  -H "x-api-key: <your-pat>"
+```
+
+响应中的每个组织都有一个 `id` 和一个 `display_name`。删除组织前请核对显示名称，因为删除无法撤销。
+
+## 删除组织
+
+使用 PAT 发送 `DELETE` 请求：
+
+```bash
+curl -i -X DELETE "https://<your-langsmith-host>/api/v1/orgs/<organization_id>" \
+  -H "x-api-key: <your-pat>"
+```
+
+响应为以下之一：
+
+- **`202 Accepted`**：删除已开始或已在进行中。`Location` 响应头包含状态 URL。
+- **`204 No Content`**：组织不存在或已被删除。
+- **`403 Forbidden`**：你不满足[前置条件](#prerequisites)。
+- **`409 Conflict`**：该组织是启用了 OIDC SSO 的实例上的默认 SSO 预配组织，或者是 `config.agentBuilder.oauthProviderOrgId` 或 `fleet.oauth.providerOrgId` 中设置的组织。请将另一个组织设为默认组织，或更改该设置，然后重试。
+
+请求被接受后，组织会被禁用。不久后，其成员和 API keys 将无法再访问该组织。
+
+## 检查删除状态
+
+向状态 URL 发送 `GET` 请求：
+
+```bash
+curl "https://<your-langsmith-host>/api/v1/orgs/<organization_id>/deletion" \
+  -H "x-api-key: <your-pat>"
+```
+
+删除运行期间，响应包含其 `status`，以及 `requested_at` 中的请求时间：
+
+- **`QUEUED`** 或 **`RUNNING`**：删除正在等待开始或正在进行。
+- **`RETRYING`**：删除被中断，并会自动恢复。无需采取任何操作。
+- **`FAILED`**：删除已停止。`last_failed_at` 和 `last_error` 描述错误。请参阅[重试失败的删除](#retry-a-failed-deletion)。
+
+删除完成后，端点会返回 `410 Gone`。如果未为该组织请求删除，或者删除已在 30 天前以上完成，端点会返回 `404 Not Found`。
+
+一次删除至少需要一小时，对于 trace 数据量很大的组织，所需时间会更长。如果 LangSmith pod 在删除期间重启，删除会自动恢复。如果删除被反复中断，其状态会变为 `FAILED`。
+
+## 重试失败的删除 {#retry-a-failed-deletion}
+
+如果状态为 `FAILED`，请检查 `last_error`，解决原因，然后再次发送 `DELETE` 请求。删除会重新开始，并移除剩余的数据。
+
+## 审查删除的内容
+
+删除操作会移除组织、其 workspaces 及其数据，包括 traces、datasets、experiments、prompts、deployments、Fleet agents、sandboxes 和存储的文件。
+
+删除操作会保留以下内容：
+
+- **审计日志条目**：记录删除请求的条目。
+- **其他组织中的用户**：同时也是另一个组织成员的用户账户。
+- **实例管理员账户**：邮箱位于 `config.superAdmins` 中的账户，即使被删除的组织是这些账户唯一的组织。
+
+## 在更早版本上删除组织 {#delete-an-organization-on-earlier-versions}
+
+在早于 0.18.15 的 Helm chart 版本上，请使用脚本删除组织，该脚本会从 ClickHouse 中移除组织的 traces，并从 Postgres 中移除组织。该脚本不会移除 blob 存储或其他服务中的数据。
+
+### 脚本前置条件
+
+运行脚本之前，请设置以下内容：
 
 1. kubectl
 
@@ -30,7 +112,7 @@ LangSmith UI 目前不支持从 self-hosted LangSmith 实例中删除单独的�
    * Database name
      * 如果使用 bundled 版本，这里是 `postgres`
 
-4. Clickhouse 数据库凭证
+4. ClickHouse 数据库凭证
 
    * Host
    * Port
@@ -41,22 +123,22 @@ LangSmith UI 目前不支持从 self-hosted LangSmith 实例中删除单独的�
    * Database name
      * 如果使用 bundled 版本，这里是 `default`
 
-5. 从你将执行迁移脚本的机器，能够连接 PostgreSQL 数据库
+5. 从运行脚本的机器连接到 PostgreSQL 数据库。
 
    * 如果你使用的是 bundled 版本，可能需要把 postgresql service 做端口转发到本地机器
    * 运行 `kubectl port-forward svc/langsmith-postgres 5432:5432`，把 postgresql service 转发到本地机器
 
-6. 从你将执行迁移脚本的机器，能够连接 Clickhouse 数据库
+6. 从运行脚本的机器连接到 ClickHouse 数据库。
 
    * 如果你使用的是 bundled 版本，可能需要把 clickhouse service 做端口转发到本地机器
      * 运行 `kubectl port-forward svc/langsmith-clickhouse 8123:8123`，把 clickhouse service 转发到本地机器
-   * 如果你使用的是 Clickhouse Cloud，则需要指定 `--ssl` 标志，并使用 `8443` 端口
+   * 如果你使用的是 ClickHouse Cloud，请指定 `--ssl` 标志并使用 `8443` 端口。
 
 7. 用于删除组织的脚本
 
    * 下载 [delete organization script](https://github.com/langchain-ai/helm/blob/main/charts/langsmith/scripts/delete_organization_sh)
 
-### 为单个组织运行删除脚本
+### 运行删除脚本
 
 运行以下命令来执行组织删除脚本：
 
@@ -70,7 +152,7 @@ sh delete_organization.sh <postgres_url> <clickhouse_url> --organization_id <org
 sh delete_organization.sh "postgres://postgres:postgres@localhost:5432/postgres" "clickhouse://default:password@localhost:8123/default" --organization_id 4ec70ec7-0808-416a-b836-7100aeec934b
 ```
 
-如果你访问 LangSmith UI，此时应该就能看到该组织已经不存在了。
+该组织将不再显示在 LangSmith UI 中。
 
 ---
 

@@ -10,7 +10,15 @@ description: 使用 A2A 协议让 agents 之间能够通信，并在 LangSmith �
 
 ## 协议版本
 
-Agent Server 使用 A2A **v1.0** JSON-RPC 绑定，同时也接受 v0.3 的方法名，因此已有的 v0.3 客户端可以继续工作。agent card 会声明一个接口：
+Agent Server 使用 A2A **v1.0** JSON-RPC 绑定，同时也接受 v0.3 的方法名，因此已有的 v0.3 客户端可以继续工作。发送 `A2A-Version: 1.0` 可选择 v1 响应结构，包括流式响应。缺少该请求头、值为空或值为 `0.3` 时，仍使用旧版响应结构。仅凭方法名不能选择 v1 的线上格式。
+
+协商时会比较主版本号和次版本号，忽略数字补丁版本。例如，`1.0.1` 会选择 v1 输出，`0.3.1` 会选择旧版输出。不受支持的主版本/次版本以及格式错误的请求头值会返回 JSON-RPC 错误 `-32009`。值前后的空白会被忽略。
+
+<Note>
+线上版本协商需要 Agent Server `0.19.0` 或更高版本。更早的版本会忽略 `A2A-Version`，并始终返回旧版响应结构。
+</Note>
+
+agent card 会声明一个接口：
 
 ```json
 "supportedInterfaces": [
@@ -23,9 +31,22 @@ Agent Server 使用 A2A **v1.0** JSON-RPC 绑定，同时也接受 v0.3 的方�
 ```
 
 <Warning>
-你发送的方法名还会决定响应中枚举值的大小写。v1.0 方法名返回 SCREAMING_SNAKE_CASE（`TASK_STATE_WORKING`、`ROLE_AGENT`）；v0.3 方法名返回小写形式（`working`、`agent`）。每个客户端选定一种命名体系并保持不变。
+如果未使用 v1 线上版本协商，方法名会选择响应中的枚举值大小写。v1.0 方法名返回 SCREAMING_SNAKE_CASE（`TASK_STATE_WORKING`、`ROLE_AGENT`）；v0.3 方法名返回小写形式（`working`、`agent`）。每个客户端选定一种命名体系并保持不变。响应外层结构还取决于方法：`SendMessage` 会把 task 包在 `result.task` 中，而 `GetTask` 和所有 v0.3 方法都直接放在 `result` 上返回。`ListTasks` 返回 `result.tasks`。
 
-响应外层结构因方法而异，而不是因命名体系而异：`SendMessage` 会把 task 包在 `result.task` 中，而 `GetTask` 和所有 v0.3 方法都直接放在 `result` 上返回。`ListTasks` 返回 `result.tasks`。
+使用 v1 线上版本协商时，两种方法体系都会返回 SCREAMING_SNAKE_CASE 枚举值。发送类方法会把 task 包在 `result.task` 中，task 查询会直接放在 `result` 上返回，`ListTasks` 返回 `result.tasks`。
+</Warning>
+
+请求头还会改变响应中的以下部分：
+
+| 区域 | 旧版输出 | V1 输出 |
+|---|---|---|
+| Task、message 和 part | 携带 `kind` 和嵌套的 file 字段 | 省略协议中的 `kind`，并使用 `url` / `raw`、`mediaType` 和 `filename` |
+| 流式事件 | 带 `final` 的扁平对象 | `statusUpdate` / `artifactUpdate` 包装 |
+| 工具结果封装 | 为现有客户端保留的 `tool_results` | 服务器生成的封装使用 `toolResults`；应用数据保持不变 |
+| 时间戳 | 带 `+00:00` 后缀的 UTC | 带 `Z` 后缀的 UTC |
+
+<Warning>
+使用 `a2a-sdk` Python 包 1.x 构建的客户端默认会在每个请求中发送 `A2A-Version: 1.0`。当你的 deployment 升级到 Agent Server `0.19.0` 后，这些客户端无需任何更改就会开始收到 v1 响应结构。在升级之前，请更新会读取 `kind`、`final`、嵌套 `file` 字段或 `tool_results` 的客户端代码。
 </Warning>
 
 ## 支持的方法
@@ -200,6 +221,8 @@ agent card 中包含 assistant 的名称、描述、可用技能、支持的输�
 
 `FilePart` 双向可用。入站的 file、image、audio 和 video parts 会转换为 LangChain content blocks。出站的 content blocks 会映射回 `FilePart`，无论是在 task 历史中，还是在最终流式传输的 artifact 中。MIME 类型、URI 和文件名原样透传；内联数据会被重新编码为标准 base64。
 
+入站 parts 可以使用 v0.3 的 `file` 对象，也可以使用 v1 的 `url` 和 `raw` 成员，并可选择携带 `mediaType` 和 `filename`。无论 `A2A-Version` 请求头是什么，Agent Server 都接受这两种形式，并且不会自行获取 `url` 的值。如果一个 part 将 `url` 或 `raw` 与其他内容成员（`text`、`data`、`url`、`raw` 或 `file`）组合在一起，会返回 JSON-RPC 错误 `-32602`。使用 `A2A-Version: 1.0` 时，每个 part 必须恰好携带一个内容成员，任何其他 part 都会返回 `-32602`。
+
 ### A2UI v0.9
 
 A2UI 默认关闭。可以通过环境变量为 deployment 中的每个 assistant 开启它：
@@ -286,9 +309,10 @@ A2A_ALLOWED_TOOL_CALL_RESULTS=generative_ui_tool,another_tool
 | `historyScope` | `0.15.0` |
 | 中断 artifact 中的 `response_schema` | `0.16.0` |
 | `SendMessage` 上的 `returnImmediately` 和 `blocking` | `0.18.0` |
+| `A2A-Version` 线上版本协商、v1 `url` 和 `raw` 输入 parts | `0.19.0` |
 
 ```bash
-pip install "langgraph-api>=0.16.0"
+pip install "langgraph-api>=0.19.0"
 ```
 
 你的 graph 的 state 必须包含 `messages` 键，才能接受 A2A 的 text 和 file parts。输入 schema 中没有 `messages` 字段的 assistant 会被拒绝，并返回说明性错误。
@@ -711,14 +735,9 @@ Agent Server 在每次 CI 构建中都会将 TCK 作为必需检查运行，并�
 
 | 差距 | 你会观察到的现象 |
 |---|---|
-| 响应的线上格式仍为 v0.3 | Task、message 和 part 携带 `kind` 和 `mimeType`，而不是 v1.0 的成员存在性判别 |
-| 流式事件是扁平的 | SSE 发出带 `final` 的 v0.3 对象，而不是 `statusUpdate` / `artifactUpdate` 包装 |
-| `tool_results` 是 snake_case | v1.0 期望的是 `toolResults`。保留现状是有意为之，因为线上 A2UI 客户端读取这个键 |
-| 时间戳 | 序列化为 `+00:00`，而不是 ISO 8601 的 `Z` 后缀 |
 | `SubscribeToTask` | 在规范要求 `-32001` 的地方返回 `-32601` |
 | 推送通知配置 | 在规范要求 `-32003` 的地方返回 `-32601` |
 | 错误不携带 `data` | 没有附加 `google.rpc.ErrorInfo` 的 reason 或 domain |
-| `A2A-Version` 请求头 | 未被读取，因此不支持的版本会被照常处理，而不是返回 `-32009` |
 | agent card 缓存 | 没有 `Cache-Control`、`ETag` 或 `Last-Modified` 头 |
 | `GetExtendedAgentCard` | 已提供，但从未通过 `capabilities.extendedAgentCard` 声明 |
 
