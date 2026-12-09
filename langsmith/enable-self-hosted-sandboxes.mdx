@@ -42,7 +42,7 @@ Azure 上的自托管 Sandboxes 需要 LangSmith Helm chart v17（`0.17.x`）。
 
 默认情况下，`langsmith` release 会将 sandbox runtime 与 LangSmith 一起部署。使用 `sandboxes.external.enabled: true` 时，运行时是外部的：由第二个 Helm release `langsmith-sandbox` 部署它，通常位于专用集群中，而 wildcard ingress 仍保留在 LangSmith 集群中。
 
-## 前提条件
+## 前提条件 {#prerequisites}
 
 <Steps>
   <Step title="安装基础 LangSmith 平台">
@@ -56,7 +56,7 @@ Azure 上的自托管 Sandboxes 需要 LangSmith Helm chart v17（`0.17.x`）。
   <Step title="添加支持 KVM 的节点">
     你的集群必须包含专用节点，这些节点能够运行嵌套工作负载，且 Linux KVM 在 `/dev/kvm` 处可用。
 
-    这些节点可以是裸金属机器，也可以是启用了嵌套虚拟化的受支持云实例。在 AWS 和 GCP 上，请使用向 sandbox runtime 暴露 `/dev/kvm` 的 x86_64 Linux 实例。
+    这些节点可以是裸金属机器，也可以是启用了嵌套虚拟化的受支持云实例。在 AWS 和 GCP 上，请使用向 sandbox runtime 暴露 `/dev/kvm` 的 x86_64 Linux 实例。在 AWS 上，Graviton 裸金属（`.metal`）实例也可以运行 Arm64 host；请参阅[运行 Arm64 host 或 host pool](#optional-run-arm64-hosts-or-host-pools)。GCP 的 Arm VM 无法使用嵌套虚拟化，因此不能运行 sandbox host。
 
     <Warning>
     在 EKS 上，VPC CNI 插件必须是 **v1.21 或更高版本**。`v1.20.0` 在第 8 代
@@ -180,13 +180,13 @@ Azure 上的自托管 Sandboxes 需要 LangSmith Helm chart v17（`0.17.x`）。
   </Step>
 </Steps>
 
-## 裸金属和本地部署集群的节点要求
+## 裸金属和本地部署集群的节点要求 {#node-requirements-for-bare-metal-and-on-premises-clusters}
 
 在托管云集群上，支持 KVM 的节点池已满足这些要求。在裸金属和本地部署的 Kubernetes 集群上，请在[使用 Helm 启用 Sandboxes](#enable-with-helm) 之前，确认每个 sandbox 节点和集群都满足这些要求。
 
 每个 sandbox 节点需要：
 
-- **CPU 架构**：x86-64（`amd64`）。sandbox runtime 不能在 Arm 节点上运行。
+- **CPU 架构**：x86-64（`amd64`），或 LangSmith Helm chart 0.19.0-rc.21 及更高版本支持的 Arm64（`arm64`）。如果要在同一个集群中运行这两种架构，或添加更新的 CPU 代次，请参阅[运行 Arm64 host 或 host pool](#optional-run-arm64-hosts-or-host-pools)。
 - **硬件虚拟化**：固件中启用了虚拟化扩展、KVM 内核模块已加载，且 `/dev/kvm` 存在。
 - **cgroup v2**：具有可用 `cpu` 控制器的统一 cgroup 层级结构。sandbox runtime 用它来强制执行每个 sandbox 的 CPU 限制。
 - **TUN/TAP 和 FUSE**：`/dev/net/tun` 用于 sandbox 网络接口，`/dev/fuse` 用于 JuiceFS 挂载。
@@ -483,6 +483,83 @@ sandboxes:
 
 关于要求、bypass 列表、代理身份验证、HTTPS 代理的 CA 信任以及安全注意事项，请参阅[通过正向代理路由 Sandbox egress](/langsmith/self-host-sandbox-egress-proxy)。
 
+## 可选：运行 Arm64 host 或 host pool {#optional-run-arm64-hosts-or-host-pools}
+
+<Note>
+Arm64 sandbox host 和 host pool 需要 LangSmith Helm chart 0.19.0-rc.21（应用版本 0.19.7rc1）或更高版本。
+</Note>
+
+Sandbox host 可以运行在 `amd64` 或 `arm64` 节点上。每个 sandbox 都在某一架构的 host 上运行：其 image 或 snapshot 必须针对该架构构建，内存 snapshot 也只能在捕获它的架构上恢复。
+
+要让所有 host 都在 Arm64 上运行，请将 host node selector 指向 Arm64 节点，并设置默认架构：
+
+```yaml
+sandboxes:
+  guestArchitecture: "arm64"
+  sandboxHost:
+    deployment:
+      nodeSelector:
+        kubernetes.io/arch: "arm64"
+        sandbox.langsmith.com/host: "true"
+```
+
+Host pool 让一个集群可以运行多种节点，例如在 x86-64 节点旁运行 Arm64 节点，或在当前 CPU 代次旁运行更新的 CPU 代次。默认 host 运行在某一类节点上，每个 pool 则以独立的 `sandbox-host` Deployment 形式添加另一类节点，名称为 `<default name>-<pool>`，并运行在自己的节点上。以下示例将 x86-64 host 保留为默认 host，并添加一个 Arm64 pool 和一个用于更新 x86-64 代次的 pool：
+
+```yaml
+sandboxes:
+  guestArchitecture: "amd64"
+  sandboxHost:
+    deployment:
+      nodeSelector:
+        kubernetes.io/arch: "amd64"
+        sandbox.langsmith.com/host: "true"
+    pools:
+      arm64:
+        enabled: true
+        deployment:
+          nodeSelector:
+            kubernetes.io/arch: "arm64"
+            sandbox.langsmith.com/host: "true"
+      amd64-next:
+        enabled: true
+```
+
+- 请为每个 pool 配置仅由该 pool 的 node selector 匹配的节点，默认 host 的 node selector 也不能匹配这些节点。没有 `deployment.nodeSelector` 的 pool 会选择 `sandbox.langsmith.com/host-pool: <pool>`，因此请给 `amd64-next` 节点添加 `sandbox.langsmith.com/host-pool=amd64-next` label，而不要添加默认 host 所选择的 `sandbox.langsmith.com/host=true`。
+- `sandboxes.guestArchitecture` 指定默认 host 的架构。未指定架构创建的 sandbox 会从该架构的默认 snapshot 启动；未指定架构的 snapshot 构建任务会在该架构的 host 上运行。基于现有 snapshot 创建的 sandbox 仍只会在该 snapshot 对应架构的 host 上运行。启用 pool 后，chart 要求必须设置此项。
+- Pool 会继承默认 host 的 `deployment` 和 `autoscaling` 设置，并覆盖其中显式设置的值：map 按 key 合并，list 和标量则整体替换。pool 的 `deployment.nodeSelector` 会替换默认值。如果 pool 的节点将 JuiceFS 缓存保存在其他路径，请设置该 pool 的 `cacheDirs`。
+- 请像处理默认 host 一样给 pool 的节点添加 taint（`sandbox.langsmith.com/host=true:NoSchedule`），或设置 pool 的 `deployment.tolerations`。
+- 当带有已保存内存的 sandbox 启动时，LangSmith 会优先选择已就绪且使用保存该内存的 CPU 型号的 host。匹配的 host 并不保证一定能恢复。如果内存无法恢复，sandbox 会从磁盘启动，但不会带有内存状态；如果该请求必须使用这部分内存，则请求会失败。按 CPU 代次划分 pool，可以让每一代 host 独立扩缩容。
+- 启用自动扩缩容后，每个 pool 会在各自的 `minReplicas` 和 `maxReplicas` 之间扩缩容。默认 host 必须至少保留一个副本。
+- `sandboxes.sandboxHost.pdb` 默认禁用。设置 `pdb.enabled: true` 后，一个预算会覆盖所有 pool，因此默认情况下，节点 drain 会在所有 pool 中一次驱逐一个 host。该预算不会限制 Deployment 的滚动更新，也不会限制 Deployment 的删除。
+- 如果要镜像同步 image，请复制 `sandbox-host` image 的所有平台。例如，除非传入 `--platform`，否则 `crane copy` 会复制所有平台。请参阅 [Sandboxes 的附加镜像](/langsmith/self-host-mirroring-images#additional-images-for-sandboxes)。
+
+要向现有安装添加 pool：
+
+1. 将 `sandboxes.guestArchitecture` 设置为当前 host 的架构，并升级到支持 pool 的 chart 版本。等待所有 `sandbox-host` pod 都运行新 release。
+2. 添加该 pool 的节点，然后启用该 pool 并再次升级。
+
+要移除 pool，请设置 `enabled: false` 并升级。不要使用 `kubectl delete --cascade=orphan` 删除 pool 的 Deployment：默认的 `sandbox-host` Deployment 会接管成为孤儿的 ReplicaSet 并将其缩容。
+
+### 将默认 host 迁移到新节点 {#move-the-default-hosts-to-new-nodes}
+
+Pool 不能替代默认 host。默认 host 负责向 LangSmith 上报所有 pool 的 host，因此只要启用了任何 pool，chart 就会始终运行默认 host，并要求至少有一个副本。要将默认 host 迁移到新节点，例如迁移到同一架构中更新的 CPU 代次，请修改它们自己的 node selector：
+
+```yaml
+sandboxes:
+  sandboxHost:
+    deployment:
+      nodeSelector:
+        kubernetes.io/arch: "amd64"
+        sandbox.langsmith.com/host: "true"
+        node.kubernetes.io/instance-type: "<new instance type>"
+```
+
+随后，`sandbox-host` Deployment 会逐个替换 host。每个即将停止的 host 都会尝试将其 sandbox 实时迁移到其他已就绪的 host。对于无法迁移的 sandbox，它会先尝试保存其内存，再将其挂起。已保存的内存只会在兼容的 host 上恢复，因此当旧 CPU 型号的最后一个 host 停止后，这些 sandbox 可以从磁盘启动，但不会带有内存状态。请先按[在 rollout 之前验证转换](/langsmith/self-host-sandbox-operations#validate-a-transition-before-rollout)中的说明验证这次迁移。
+
+要先把新节点与旧节点一起运行，请将它们添加为临时 pool。准备好后，将默认 host 的 node selector 指向新节点，例如指向这些节点已带有的 `sandbox.langsmith.com/host-pool: <pool>` label，并在同一次升级中禁用该 pool。每个节点最多运行一个 sandbox host，因此在临时 pool 的 host 离开节点之前，替代的默认 host 无法调度到该节点。请确保有足够的可用合格节点来承载替代 host，否则迁移会停滞。禁用 pool 会删除其 Deployment，这会一次性停止该 pool 的所有 host，而不是逐个停止，且不受 `sandboxes.sandboxHost.pdb` 约束。每个 host 仍会在退出前尝试迁移或挂起其 sandbox。请在暂存集群中演练这次交接以及回滚。
+
+请让默认 host 保持在同一架构上。要引入其他架构，请按[规划机型变更](/langsmith/self-host-sandbox-operations#plan-machine-changes)中的说明为其添加 pool。
+
 ## 验证安装
 
 升级完成后，验证 sandbox runtime pods 和 JuiceFS 卷是否就绪：
@@ -502,11 +579,20 @@ kubectl get pods,pvc -n <namespace>
 
 ## 升级注意事项
 
-Sandbox runtime 镜像的变更通过 `sandbox-host` Kubernetes Deployment 滚动发布。chart 默认使用无 surge 的滚动更新策略，因此 host 一次只被替换一个。
+Sandbox runtime 镜像的变更通过 `sandbox-host` Kubernetes Deployment，以及每个已启用 host pool 各自的 Deployment 滚动发布。chart 默认使用无 surge 的滚动更新策略，因此每个 Deployment 会逐个替换其 host。不同 pool 可能各有一个 host 同时重启。
 
-在正常的 Helm upgrade 期间，正在终止的 host 会停止接受新的 Sandboxes，尝试将每个运行中 Sandbox 的 VM 内存保存到 JuiceFS，然后在 pod 退出之前停止这些 VM。此次关机受 `sandbox-host` pod 终止宽限期的限制，默认为 300 秒。这不是实时迁移：该 host 上的 Sandboxes 会在重启期间被中断。
+在正常的 Helm upgrade 期间，正在终止的 host 会停止接受新的 sandbox。从 LangSmith 应用版本 0.18.10 开始，它会先尝试将每个运行中的 sandbox 实时迁移到另一个已就绪的 host。对于无法迁移的 sandbox，它会将其挂起，并尝试把每个 sandbox 的 VM 内存保存到 JuiceFS，然后在 pod 退出之前停止这些 VM。在更早的版本中，host 会以这种方式挂起所有运行中的 sandbox。此次关机受 `sandbox-host` pod 终止宽限期的限制，默认为 300 秒。宽限期结束后，即使内存保存尚未完成，Kubernetes 也会停止该 host。
 
-Sandboxes 不会被主动重启。当用户或 API 操作启动 Sandbox，或某个请求路径唤醒它时，它们才会再次启动。随后 LangSmith 会将 Sandbox 放置到可用的 host 上，如果关机捕获已完成，则从已保存的内存镜像恢复。如果内存镜像缺失或不完整，Sandbox 会从已保存的根文件系统启动。
+已挂起的 sandbox 不会被主动重启。当用户或 API 操作启动 sandbox，或某个请求路径将其唤醒时，它们才会再次启动。随后 LangSmith 会将 sandbox 放置到可用的 host 上，如果关机时的内存捕获已完成，且有兼容的 host 就绪，则从已保存的内存镜像恢复。否则，sandbox 会从已保存的根文件系统启动；如果启动必须依赖已保存的内存，则启动会失败。
+
+### 为 v0.19 更新 callback 校验器 {#update-callback-verifiers-for-v0-19}
+
+从 LangSmith v0.19 开始，位于 `/.well-known/jwks.json` 的平台 JWKS 不再列出 sandbox callback key。LangSmith 只在位于 `/api/v2/sandboxes/jwks.json` 的 sandbox callback JWKS 中发布这些 key，并将其与用于签发 LangSmith 登录和用户 token 的 key 分开。如果某个服务对照平台 JWKS 校验[代理 callback 签名](/langsmith/sandbox-auth-proxy#verify-callback-requests)，升级后该校验会失败，直到该服务改为读取 sandbox callback JWKS，或使用会读取该 JWKS 的 SDK 校验器。
+
+请在升级之前更新这些服务：
+
+- **SDK 校验器**：升级到 `SandboxTokenVerifier` 会读取 sandbox callback JWKS 的 SDK 版本。在未提供该 JWKS 的 LangSmith 版本上，这些校验器会回退到平台 JWKS。因此它们在升级前后都能正常工作。
+- **你自己的校验器**：先请求 sandbox callback JWKS。如果请求返回 HTTP 401、403 或 404，如同在低于 v0.19 的版本上那样，请改为从平台 JWKS 读取 callback key。仅读取 sandbox callback JWKS 的校验器在升级前会失败，而仅读取平台 JWKS 的校验器在升级后会失败。
 
 ---
 

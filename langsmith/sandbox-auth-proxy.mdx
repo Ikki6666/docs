@@ -997,9 +997,20 @@ X-LangSmith-Signature-JWT: <signature>
 
 proxy 会把响应中的每个 header 都注入 sandbox 的出站请求，并按 `ttl_seconds` 缓存结果。任何非 2xx 响应、传输错误或格式错误的 JSON 都会按 fail closed 处理，也就是 sandbox 请求会以 `502 callback resolution failed` 被拒绝，不会注入任何 header，也不会缓存结果。重定向不会被跟随，并算作失败。
 
-### 校验 callback 请求
+### 校验 callback 请求 {#verify-callback-requests}
 
-`request_headers` 让你的端点检查你自己选择的共享密钥。要验证请求来自 LangSmith 且在传输中未被篡改，请检查 `X-LangSmith-Signature-JWT` header。它是一个使用 Ed25519 密钥签名的 JWT（`alg: EdDSA`），其公钥发布在 `<LANGSMITH_ENDPOINT>/.well-known/jwks.json`，由 token 的 `kid` 选择。
+`request_headers` 让你的端点检查你自己选择的共享密钥。要验证请求来自 LangSmith 且在传输中未被篡改，请检查 `X-LangSmith-Signature-JWT` header。它是一个使用 Ed25519 密钥签名的 JWT（`alg: EdDSA`），其公钥发布在 sandbox callback JWKS 中，由 token 的 `kid` 选择。LangSmith 会在你的 LangSmith API 主机上的 `/api/v2/sandboxes/jwks.json` 路径无需身份验证即可提供 sandbox callback JWKS，例如 `https://api.smith.langchain.com/api/v2/sandboxes/jwks.json`。它只列出签署 sandbox callbacks 的密钥。
+
+v0.19 之前的自托管 LangSmith 版本不提供 sandbox callback JWKS：请求该资源会返回 HTTP 401、403 或 404。在这些版本上，请从同一主机上的平台 JWKS（`/.well-known/jwks.json`）读取 callback 密钥。要在任何版本上都能正常工作，请先请求 sandbox callback JWKS，仅当该请求返回上述任一状态码时，再读取平台 JWKS。SDK 校验器采用这一逻辑。
+
+<Warning>
+Sandbox callback 密钥正在从平台 JWKS（`/.well-known/jwks.json`）中移出，该 JWKS 会列出签署 LangSmith 登录凭证和用户 token 的密钥：
+
+- **Cloud**：平台 JWKS 不会早于 2026 年 12 月 10 日 16:00 UTC 停止列出 sandbox callback 密钥。一旦停止列出，使用平台 JWKS 校验的 callback 签名就会失败。
+- **自托管**：从 LangSmith v0.19 开始，平台 JWKS 不再列出 sandbox callback 密钥。参见[为 v0.19 更新 callback 校验器](/langsmith/enable-self-hosted-sandboxes#update-callback-verifiers-for-v0-19)。
+
+在该变更生效之前，请从 sandbox callback JWKS 读取 callback 密钥，或升级到 `SandboxTokenVerifier` 会读取 sandbox callback JWKS 的 SDK 版本。校验 LangSmith 登录凭证或用户 token 时，绝不能接受 sandbox callback JWKS 中的密钥。
+</Warning>
 
 | Claim | Expected value |
 |-------|----------------|
@@ -1009,7 +1020,13 @@ proxy 会把响应中的每个 header 都注入 sandbox 的出站请求，并按
 | `exp` | 签发后五分钟；拒绝过期的 token |
 | `body_sha256` | 原始请求 body 的十六进制 SHA-256 |
 
-对照 JWKS 验证签名，检查上面的每个 claim，对你收到的 body 求哈希并与 `body_sha256` 比较。然后信任 body 中的 `identity`。
+对照 sandbox callback JWKS 验证签名，检查上面的每个 claim，对你收到的 body 求哈希并与 `body_sha256` 比较。然后信任 body 中的 `identity`。
+
+LangSmith 各 SDK 使用 `SandboxTokenVerifier` 执行这些检查：Python 中为 `verify_callback`（安装 `langsmith[sandbox-auth]`），JavaScript 中为 `verifyCallback`，Go 中为 `VerifyCallback`。Python SDK `langsmith` 0.16.8 或更高版本、JavaScript SDK `langsmith` 0.14.5 或更高版本，以及 Go SDK `langsmith-go` v0.35.0 或更高版本会从 sandbox callback JWKS 读取 callback 密钥：
+
+- **URL**：根据你的 API URL 推导（默认使用 `LANGSMITH_ENDPOINT`）。如果只传入路径为 `/.well-known/jwks.json` 的平台 JWKS URL，校验器会使用相同的 origin。要自行设置 URL，请在 Python 中传入 `callback_jwks_url`，在 JavaScript 中传入 `callbackJwksUrl`，或在 Go 中传入 `CallbackJWKSURL`。
+- **较旧的 LangSmith 版本**：在不提供 sandbox callback JWKS 的 LangSmith 版本上，校验器会改为从平台 JWKS 读取 callback 密钥。
+- **用户 token**：`verify_user_token`、`verifyUserToken` 和 `VerifyUserToken` 会拒绝 `kid` 列在 sandbox callback JWKS 中的 token。
 
 ### 示例
 

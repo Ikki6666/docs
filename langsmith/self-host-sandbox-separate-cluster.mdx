@@ -62,7 +62,7 @@ runtime chart 使用与内嵌 runtime 相同的设置，但不带 `sandboxes.` �
 
 ### 所有云平台
 
-- **节点**：支持 KVM 的 `linux/amd64` 节点，带有 `sandbox.langsmith.com/host=true:NoSchedule` taint，并添加与 `sandboxHost.deployment.nodeSelector` 匹配的 label。node selector 没有默认值，缺失时 chart 无法渲染。默认 toleration 与上述 taint 匹配；对于其他 taint，请覆盖 `sandboxHost.deployment.tolerations`。关于节点级要求，请参阅[启用 Sandboxes 的前置条件](/langsmith/enable-self-hosted-sandboxes#prerequisites)和[裸金属及本地部署集群的节点要求](/langsmith/enable-self-hosted-sandboxes#node-requirements-for-bare-metal-and-on-premises-clusters)。
+- **节点**：支持 KVM 的 `linux/amd64` 或 `linux/arm64` 节点，带有 `sandbox.langsmith.com/host=true:NoSchedule` taint，并添加与 `sandboxHost.deployment.nodeSelector` 匹配的 label。node selector 没有默认值，缺失时 chart 无法渲染。默认 toleration 与上述 taint 匹配；对于其他 taint，请覆盖 `sandboxHost.deployment.tolerations`。关于节点级要求，请参阅[启用 Sandboxes 的前置条件](/langsmith/enable-self-hosted-sandboxes#prerequisites)和[裸金属及本地部署集群的节点要求](/langsmith/enable-self-hosted-sandboxes#node-requirements-for-bare-metal-and-on-premises-clusters)。要运行多种节点（例如同时运行两种架构或两个 CPU 代次），请在 runtime chart 的 `sandboxHost.pools` 下添加 host pool（0.19.0-rc.2 或更高版本），并在 `langsmith` release 中设置 `sandboxes.guestArchitecture`。pool 采用[运行 Arm64 host 或 host pool](/langsmith/enable-self-hosted-sandboxes#optional-run-arm64-hosts-or-host-pools)中描述的设置，但这些设置位于 `sandboxHost` 下，而不是 `sandboxes.sandboxHost`。
 - **JuiceFS metadata Redis**：使用 `maxmemory-policy noeviction`。当其他集群可以访问它时，要求启用 AUTH、TLS 或 IAM 身份验证。启用 Sandboxes 前置条件中的存储后端和 bucket 格式适用于 `juicefs.storage` 和 `juicefs.bucket`。
 - **LangSmith 主机名**：将 `langsmith` release 中的 `config.hostname` 设置为 sandbox 集群可访问的地址。使用外部 runtime 时，如果未设置该项，或者使用的是 loopback 或集群内 Service 地址，chart 将无法渲染。
 - **`config.endpoint`**：将 runtime chart 的 `config.endpoint` 设置为 `https://<LangSmith hostname>[/<base path>]/api`，即外部可访问的 LangSmith API，并包含 `/api` 前缀。
@@ -70,18 +70,20 @@ runtime chart 使用与内嵌 runtime 相同的设置，但不带 `sandboxes.` �
 - **网络**：开放[配置网络](#configure-the-network)中列出的路径。
 - **Secrets**：按照[创建 runtime Secret](#create-the-runtime-secret) 创建 Secret。
 
+要向现有安装添加 pool，请先升级 `langsmith` release，并将 `sandboxes.guestArchitecture` 设置为当前 host 的架构。然后升级 `langsmith-sandbox`，等到所有现有 host 都在新 release 上就绪后，再启用 pool。
+
 如果 sandbox 集群无法从公共 registry 拉取镜像，请按照 [Sandboxes 的其他镜像](/langsmith/self-host-mirroring-images#additional-images-for-sandboxes)中的说明镜像 `sandbox-host` 镜像，并将 runtime chart 中的 `images.sandboxHostImage.repository` 设置为镜像仓库。在镜像仓库中保留该镜像的 release tag，并让 `images.sandboxHostImage.tag` 保持为空，使镜像跟随 chart 的 appVersion。固定 tag 在升级 chart 时不会改变。
 
 ### Amazon EKS
 
 - **身份**：为 sandbox 集群配置 IAM OIDC provider，以及一个信任 `system:serviceaccount:<namespace>:<service-account-name>` 的 IAM role。设置 `sandboxHost.serviceAccount.name`，使 subject 保持稳定。设置 `workloadIdentity.provider: aws` 和 `workloadIdentity.aws.roleArn`。
 - **存储授权**：在 `arn:aws:s3:::<bucket>/<juicefs.name>/*` 上授予 `s3:GetObject`、`s3:PutObject`、`s3:DeleteObject` 和 `s3:AbortMultipartUpload`，并在 `arn:aws:s3:::<bucket>` 上授予 `s3:ListBucket`，条件为 `s3:prefix` 匹配 `<juicefs.name>/*`。仅由 JuiceFS 使用的 bucket 不需要此条件。
-- **节点**：暴露 KVM 的实例类型，例如裸金属实例。
+- **节点**：暴露 KVM 的实例类型，例如裸金属实例。对于 Arm64 host，请使用 Graviton 裸金属（`.metal`）实例。
 - **缓存**：JuiceFS 缓存默认位于根卷上的 `/var/cache/juicefs`。在使用本地 NVMe 的实例类型（例如 `m5d.metal`）上，挂载这些磁盘并将 `juicefs.hostMount.cacheDirs` 指向它们。
 
 ### Google Kubernetes Engine
 
-- **集群**：Standard 集群（而非 Autopilot），其 node pool 使用 `UBUNTU_CONTAINERD` 并支持嵌套虚拟化（N2、N1、C3 或 C4）。将 node pool 的 OAuth scope 设置为 `cloud-platform`，由 IAM 授权决定访问权限。
+- **集群**：Standard 集群（而非 Autopilot），其 node pool 使用 `UBUNTU_CONTAINERD` 并支持嵌套虚拟化（N2、N1、C3 或 C4）。Arm VM 无法使用嵌套虚拟化，因此 GKE 上的 sandbox host 仅运行在 `amd64` 上。将 node pool 的 OAuth scope 设置为 `cloud-platform`，由 IAM 授权决定访问权限。
 - **身份**：设置 `workloadIdentity.provider: gcp`。`sandbox-host` 使用 host 网络，chart 也在那里运行 JuiceFS formatter，因此两者都以 node pool 的 service account 身份验证，无需 Workload Identity 绑定。让 `juicefsFormatJob.nodeSelector` 保持为空，使 formatter 运行在 sandbox node pool 上。
 - **存储授权**：使用仅由 JuiceFS 使用的 bucket，启用统一 bucket 级访问（uniform bucket-level access），并在其上为 node pool 的 service account 授予 `roles/storage.objectAdmin`。如果 JuiceFS 必须共享 bucket，请启用统一 bucket 级访问，并使用条件 `resource.name.startsWith("projects/_/buckets/<bucket>/objects/<juicefs.name>/") || resource.type == "storage.googleapis.com/Bucket"`。仅前缀条件会阻止 JuiceFS 发起的 list 调用。第二个子句允许 sandbox 节点列出 bucket 中每个对象的名称和 metadata。
 - **Redis**：使用 `juicefs.redis.iamAuthProvider: gcp` 时，使用 Memorystore for Redis Cluster，并为 node pool 的 service account 授予 `roles/redis.dbConnectionUser`。
@@ -443,6 +445,16 @@ kubectl --context <sandbox-context> -n langsmith-sandbox get deployment langsmit
 kubectl --context <sandbox-context> -n langsmith-sandbox rollout status deployment/langsmith-sandbox-sandbox-host
 kubectl --context <sandbox-context> -n langsmith-sandbox get pods
 ```
+
+启用 host pool 后，请对每个 pool 的 Deployment `langsmith-sandbox-sandbox-host-<pool>` 运行相同的 `rollout status` 检查。要检查每种已配置的架构，请创建一个使用该架构的 sandbox，并在其中运行 `uname -m`；该命令在 `amd64` host 上输出 `x86_64`，在 `arm64` host 上输出 `aarch64`。例如，使用 LangSmith CLI `v0.7.1` 或更高版本：
+
+```bash
+langsmith sandbox create smoke-arm64 --architecture arm64
+langsmith sandbox exec smoke-arm64 -- uname -m
+langsmith sandbox delete smoke-arm64
+```
+
+从 LangSmith 应用版本 0.19.7rc1 开始，sandbox 的 `architecture` 字段也会报告该架构，在 `langsmith sandbox get` 和 API 响应中均可看到。详情请参阅[选择 CPU 架构](/langsmith/sandbox-sdk#choose-a-cpu-architecture)。
 
 然后运行[验证安装](/langsmith/enable-self-hosted-sandboxes#verify-the-installation)中的 sandbox 冒烟测试。如果创建 sandbox 失败并显示 `NoSandboxHostsAvailable`，说明 control plane 没有就绪的 host。请检查 sandbox 节点能否访问 `config.endpoint`（host 用它来注册）以及[配置网络](#configure-the-network)中的其他路径。
 

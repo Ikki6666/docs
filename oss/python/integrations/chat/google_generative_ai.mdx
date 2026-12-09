@@ -151,7 +151,8 @@ pip install -U langchain-google-genai
 | `GEMINI_API_KEY` | API key（回退） | Both（见 `GOOGLE_GENAI_USE_VERTEXAI`） |
 | `GOOGLE_GENAI_USE_VERTEXAI` | 强制使用 Gemini Enterprise Agent Platform 后端（`true`/`false`） | Gemini Enterprise Agent Platform |
 | `GOOGLE_CLOUD_PROJECT` | GCP project ID | Gemini Enterprise Agent Platform |
-| `GOOGLE_CLOUD_LOCATION` | GCP region，默认 `us-central1` | Gemini Enterprise Agent Platform |
+| `GOOGLE_CLOUD_LOCATION` | GCP region，默认 `us-central1`；Interactions API 请使用 `global`、`us` 或 `eu` | Gemini Enterprise Agent Platform |
+| `LANGCHAIN_GOOGLE_USE_INTERACTIONS_API` | 将请求路由到 [Interactions API](#interactions-api)（`true` 或 `false`；在模型初始化时解析一次） | Both |
 
 要为模型调用启用自动 tracing，请设置你的 [LangSmith](/langsmith/observability) API key：
 
@@ -326,7 +327,7 @@ Gemini 模型支持多模态输入，包括文本、图片、音频、视频和 
 
 *YouTube URL 对视频输入的支持目前处于 preview。
 
-### 文件上传
+### 文件上传 {#file-upload}
 
 你可以将文件上传到 Google 服务器，并通过 URI 引用它。该方式适用于 PDF、图片、视频和音频文件。
 
@@ -939,6 +940,545 @@ response = llm_with_search.invoke(
 
 这种方式使用 Gemini 原生 JSON schema 模式来约束输出结构，同时允许使用 Google Search 等工具进行 grounding，而且仍然只需一次 LLM 调用。
 
+## Interactions API {#interactions-api}
+
+<Note>
+    Interactions API 支持需要 `langchain-google-genai>=4.6.0`。
+</Note>
+
+Google 提供 [Interactions API](https://ai.google.dev/gemini-api/docs/interactions) 作为统一接口，用于调用 Gemini 模型和由服务端托管的 [agents](/oss/python/langchain/agents)。它支持服务端会话状态、用于推理和服务端工具的结构化执行步骤、File Search 和远程 MCP 服务器等内置工具，以及异步后台执行。
+
+`ChatGoogleGenerativeAI` 在 Gemini Developer API 和 Gemini Enterprise Agent Platform 上都支持 Interactions API。在 Gemini Enterprise Agent Platform 上，请将 `location`（或 `GOOGLE_CLOUD_LOCATION`）设置为受支持的端点：`global`、`us` 或 `eu`。
+
+### 启用 Interactions API {#enable-the-interactions-api}
+
+初始化 `ChatGoogleGenerativeAI` 时设置 `use_interactions_api=True`，导出 `LANGCHAIN_GOOGLE_USE_INTERACTIONS_API=true`，或配置任何 Interactions 专属功能。
+
+省略 `use_interactions_api`（即设为 `None`）时，`ChatGoogleGenerativeAI` 会在模型初始化时解析一次 `LANGCHAIN_GOOGLE_USE_INTERACTIONS_API`：`true`、`1` 或 `yes` 会启用路由；`false`、`0` 或 `no` 会禁用路由；任何无法识别的非空值都会引发 `ValueError`。初始化后更改变量不会影响现有模型实例。初始化时或每次调用时显式设置 `use_interactions_api=True` 或 `use_interactions_api=False` 的优先级高于环境变量。
+
+初始化后 `use_interactions_api` 仍为 `None` 时，只要满足以下任一条件，`ChatGoogleGenerativeAI` 就会将请求路由到 Interactions API：
+
+- **会话状态**：设置了 `use_previous_interaction_id=True`、`previous_interaction_id`、`continuation_token` 或 `automatic_continuation`。
+- **智能体与执行**：设置了 `agent`、`agent_config`、`background`、`environment` 或 `webhook_config`，或者 `model` 以 `deep-research-` 或 `antigravity-` 开头。
+- **仅 Interactions 支持的工具**：`tools` 中包含 `file_search`、`mcp_server` 或 `retrieval` 工具定义。
+
+在单次调用中传入 `use_interactions_api=False` 可覆盖模型级或环境设置，并通过 `generateContent` 发送该请求。更改 `output_version` 永远不会切换端点。Tracing 会在 `api_endpoint` 下记录每次调用实际使用的端点（`"interactions"` 或 `"generate_content"`）。
+
+<CodeGroup>
+    ```python ChatGoogleGenerativeAI
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    model = ChatGoogleGenerativeAI(
+        model="gemini-4-hydrogen",
+        use_interactions_api=True,  # [!code highlight]
+    )
+
+    response = model.invoke("Explain context engineering in one sentence.")
+    response.content_blocks
+
+    # Override a single call to route through generateContent
+    fallback = model.invoke(
+        "Translate 'good morning' into Spanish.",
+        use_interactions_api=False,  # [!code highlight]
+    )
+    ```
+
+    ```python init_chat_model
+    from langchain.chat_models import init_chat_model
+
+    model = init_chat_model(
+        "google_genai:gemini-4-hydrogen",
+        use_interactions_api=True,  # [!code highlight]
+    )
+
+    response = model.invoke("Explain context engineering in one sentence.")
+    response.content_blocks
+    ```
+
+    ```python Environment variable
+    import os
+
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    # Set before initializing ChatGoogleGenerativeAI; resolved once at init
+    os.environ["LANGCHAIN_GOOGLE_USE_INTERACTIONS_API"] = "true"  # [!code highlight]
+
+    model = ChatGoogleGenerativeAI(model="gemini-4-hydrogen")
+    response = model.invoke("Explain context engineering in one sentence.")
+
+    # Explicit per-call flags take precedence over the environment variable
+    fallback = model.invoke("Reply with OK.", use_interactions_api=False)
+    ```
+
+    ```python Gemini Enterprise Agent Platform
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    model = ChatGoogleGenerativeAI(
+        model="gemini-4-hydrogen",
+        project="your-project-id",
+        location="global",  # Use global, us, or eu [!code highlight]
+        use_interactions_api=True,  # [!code highlight]
+    )
+
+    response = model.invoke("Explain context engineering in one sentence.")
+    response.content_blocks
+    ```
+</CodeGroup>
+
+### 配置输出格式 {#configure-output-formats}
+
+`output_version` 参数（`"v0"` 或 `"v1"`）只控制 LangChain [`AIMessage`](https://reference.langchain.com/python/langchain-core/messages/ai/AIMessage) 的表示形式，绝不会切换端点。若要调用 Interactions API，请传入 `use_interactions_api=True`（或其他路由触发条件）。
+
+可通过 `.content_blocks` 访问任何响应中规范化后的 [标准内容块](/oss/python/langchain/messages#standard-content-blocks)，或设置 `output_version` 控制 `ChatGoogleGenerativeAI` 在消息上存储内容块的方式：
+
+- **`output_version="v0"`（默认）**：在消息上保留提供商原生块格式，同时仍通过 `.content_blocks` 暴露规范化后的块。
+- **`output_version="v1"`**：在消息上存储规范化后的 LangChain v1 块（`text`、`reasoning`、`tool_call`、`server_tool_call`、`server_tool_result` 和多模态块），并设置 `response_metadata["output_version"] = "v1"`。
+
+对于 Interactions API 响应，`.content_blocks` 和 `output_version="v1"` 会为每个服务端工具（`google_search`、`code_execution`、`url_context`、`google_maps`、`file_search` 和 `mcp_server`）包含内联的 `server_tool_call` 和 `server_tool_result` 块，在 `text` 块上包含按字符索引的 `citation` 注解，并在 `extras["signature"]` 中包含带思考签名的 `reasoning` 块。
+
+<Tabs>
+    <Tab title="标准 v1">
+        ```python
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        model = ChatGoogleGenerativeAI(
+            model="gemini-4-hydrogen",
+            use_interactions_api=True,  # [!code highlight]
+            output_version="v1",  # [!code highlight]
+            include_thoughts=True,
+        )
+
+        response = model.invoke("What is 3^3? Answer in one sentence.")
+        [block["type"] for block in response.content_blocks]
+        ```
+
+        ```text
+        ['reasoning', 'text']
+        ```
+    </Tab>
+
+    <Tab title="使用 .content_blocks 的默认 v0">
+        ```python
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        model = ChatGoogleGenerativeAI(
+            model="gemini-4-hydrogen",
+            use_interactions_api=True,  # [!code highlight]
+        )
+
+        response = model.invoke(
+            "Use Google Search to find who created Python.",
+            tools=[{"type": "google_search"}],
+        )
+        [block["type"] for block in response.content_blocks]
+        ```
+
+        ```text
+        ['reasoning', 'server_tool_call', 'server_tool_result', 'text']
+        ```
+
+        Thinking 模型可以在服务端工具调用之前包含 `reasoning` 块，以在轮次之间保留思考签名。
+    </Tab>
+</Tabs>
+
+### 管理服务端会话状态 {#manage-server-side-conversation-state}
+
+Interactions API 支持可选的服务器端 Interaction 对象存储，因此你无需重新发送之前的消息即可继续多轮对话。
+
+- **`store=False`（独立调用的默认值）**：不启用服务端 Interaction 对象存储。设置 `store=False` 并不构成跨 Google 产品或账户的无条件零数据保留保证。有关保留策略，请参阅 [Interactions API 数据存储与保留](https://ai.google.dev/gemini-api/docs/interactions#data-storage-retention)。在这些响应中，`response_metadata["stored"]` 为 `False`，`response_metadata["interaction_id"]` 为 `None`。
+- **`store=True`（服务端 Interaction 存储）**：将 Interaction 对象存储在服务器上。当 `use_previous_interaction_id=True`、设置了 `previous_interaction_id`、`background=True` 或 `agent` 处于活动状态时，`ChatGoogleGenerativeAI` 会设置 `store=True`。你也可以在初始化时或每次调用时传入 `store=True` 来存储 Interaction；已存储的响应会填充 `response_metadata["interaction_id"]`（以及 `AIMessage.id`），并将 `response_metadata["stored"]` 设置为 `True`。
+
+<Note>
+    设置 `use_previous_interaction_id=True` 会选择启用服务端 Interaction 对象存储（`store=True`）。在调用中显式传入 `store=False` 会覆盖该调的自动串联，并选择退出服务端 Interaction 对象存储。将 `store=False` 与显式的 `previous_interaction_id` 或 `background=True` 一起传入会引发错误，因为有状态续接和后台轮询需要已存储的 Interaction 对象。
+</Note>
+
+#### 使用 `use_previous_interaction_id` 串联轮次 {#chain-turns-with-use_previous_interaction_id}
+
+设置 `use_previous_interaction_id=True`，即可在服务器上串联多轮历史记录、客户端工具循环和 [LangGraph](/oss/python/langgraph/quickstart) 线程。此设置会选择启用服务端 Interaction 对象存储（`store=True`）；在单次调用中传入 `store=False` 可选择退出服务端 Interaction 对象存储，并跳过该调的自动串联。在每次串联调用中，`ChatGoogleGenerativeAI` 会在消息列表中找到最新的已存储 Google `AIMessage`，将其 `interaction_id` 附加为 `previous_interaction_id`，并发送后续消息以及系统指令、`tools` 和生成参数等 Interaction 范围内的设置。
+
+```python
+from langchain.messages import HumanMessage
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+model = ChatGoogleGenerativeAI(
+    model="gemini-4-hydrogen",
+    use_previous_interaction_id=True,  # [!code highlight]
+)
+
+msg_1 = HumanMessage("Hi, my name is Maya.")
+ai_1 = model.invoke([msg_1])
+ai_1.response_metadata["interaction_id"]  # Server-assigned ID
+ai_1.response_metadata["stored"]          # True
+
+# Sends only msg_2 with previous_interaction_id set from ai_1
+msg_2 = HumanMessage("What is my name?")
+ai_2 = model.invoke([msg_1, ai_1, msg_2])
+print(ai_2.text)
+```
+
+```text
+Your name is Maya!
+```
+
+为处理非仅追加的历史记录（例如 LangGraph checkpoint 恢复、线程分支、消息编辑、裁剪、摘要，或切换后端、项目或区域），`ChatGoogleGenerativeAI` 会通过前缀指纹跟踪每轮的 Interaction ID：
+
+- **前缀分歧**：当前置消息前缀或后端范围与记录的指纹不一致时，`ChatGoogleGenerativeAI` 会记录一条警告，并使用完整消息列表启动新的服务端链。
+- **已过期或已删除的 Interaction**：如果引用的 Interaction 已过期，或不再存在于服务器上，调用会报错，而不会静默重放之前的消息。
+
+#### 传入 `previous_interaction_id` {#pass-previous-interaction_id}
+
+若要在内存中不保留之前消息的情况下，从已存储的 Interaction 继续或分支，请使用 `store=True` 运行第一轮，并将 `response_metadata["interaction_id"]` 作为 `previous_interaction_id`，与新的 `HumanMessage` 或 [`ToolMessage`](https://reference.langchain.com/python/langchain-core/messages/tool/ToolMessage) 一起传入：
+
+```python
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+model = ChatGoogleGenerativeAI(
+    model="gemini-4-hydrogen",
+    use_interactions_api=True,
+)
+
+first = model.invoke("Hi, I live in Lisbon.", store=True)  # [!code highlight]
+interaction_id = first.response_metadata["interaction_id"]
+
+second = model.invoke(
+    "Which city do I live in?",
+    previous_interaction_id=interaction_id,  # [!code highlight]
+)
+print(second.text)
+```
+
+```text
+You live in Lisbon!
+```
+
+### 在对话过程中更新系统指令 {#update-system-instructions-mid-conversation}
+
+<Note>
+    对话中途的系统输入需要 `langchain-google-genai>=4.6.0`。
+</Note>
+
+在默认使用 Interactions 路由且受支持的 Gemini Developer API 模型上，`ChatGoogleGenerativeAI` 会将首轮之后出现的 `SystemMessage` 转换为原生 `system_input` 步骤。受支持的模型请参阅 [Google 文档](https://ai.google.dev/gemini-api/docs/mid-conversation-instructions)。开头的系统指令会保留，后续 `SystemMessage` 会更新或扩展该指令，而不会重写原始工具列表。
+
+Gemini 只接受在新用户轮次开始前的 `system_input`，不接受工具循环中途的 `system_input`。如果文本 `SystemMessage` 出现在工具调用循环内，`ChatGoogleGenerativeAI` 会将其追加到开头的系统指令，而不是发送 `system_input` 步骤。
+
+```python
+from langchain.messages import HumanMessage, SystemMessage
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+model = ChatGoogleGenerativeAI(
+    model="gemini-4-hydrogen",
+    use_interactions_api=True,  # [!code highlight]
+)
+
+messages = [
+    SystemMessage("Reply only in formal English."),
+    HumanMessage("Hello!"),
+]
+response_1 = model.invoke(messages)
+messages.append(response_1)
+
+# Update the system instruction mid-conversation
+messages.append(SystemMessage("Reply only in formal French."))  # [!code highlight]
+messages.append(HumanMessage("Hello again!"))
+response_2 = model.invoke(messages)
+print(response_2.text)
+```
+
+```text
+Bonjour! Comment puis-je vous aider?
+```
+
+<Accordion title="在对话过程中添加和移除工具">
+
+如果 `SystemMessage` 的内容是包含 `system_input` 块的列表，你就可以在对话过程中添加或移除工具，而无需重新发送完整工具列表。使用 `added_tools` 引入新函数，并使用 `removed_tools` 按名称移除现有函数。
+
+```python
+from langchain.messages import HumanMessage, SystemMessage
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+lookup_order = {
+    "type": "function",
+    "name": "lookup_order",
+    "description": "Look up the shipping status of an order.",
+    "parameters": {
+        "type": "object",
+        "properties": {"order_id": {"type": "string"}},
+        "required": ["order_id"],
+    },
+}
+escalate_to_human = {
+    "type": "function",
+    "name": "escalate_to_human",
+    "description": "Hand the conversation off to a human support agent.",
+    "parameters": {
+        "type": "object",
+        "properties": {"reason": {"type": "string"}},
+        "required": ["reason"],
+    },
+}
+
+# Start the conversation with lookup_order bound
+model = ChatGoogleGenerativeAI(
+    model="gemini-4-hydrogen",
+    use_interactions_api=True,  # [!code highlight]
+).bind_tools([lookup_order])
+
+messages = [
+    SystemMessage("You are a support agent. Use tools when they apply."),
+    HumanMessage("Hi, I have a question about my order."),
+]
+messages.append(model.invoke(messages))
+
+# Mid-conversation: add escalate_to_human, remove lookup_order  # [!code highlight]
+messages += [
+    SystemMessage(
+        [
+            {
+                "type": "system_input",
+                "added_tools": [escalate_to_human],  # [!code highlight]
+                "removed_tools": [{"type": "function", "name": "lookup_order"}],  # [!code highlight]
+            }
+        ]
+    ),
+    HumanMessage(
+        "Order 4821 never arrived and I want to talk to a person. "
+        "Use whichever tool is available."
+    ),
+]
+reply = model.invoke(messages)
+print(reply.tool_calls)
+```
+
+```text
+[{'name': 'escalate_to_human', 'args': {'reason': 'Customer reports order 4821 never arrived and requests human support.'}, 'id': '...', 'type': 'tool_call'}]
+```
+
+模型会调用 `escalate_to_human`，并在对话剩余过程中不再有权访问 `lookup_order`。
+
+</Accordion>
+
+### 绑定内置服务端工具 {#bind-built-in-server-tools}
+
+使用 `bind_tools` 将服务端执行的工具绑定到 `ChatGoogleGenerativeAI`，或在每次调用时通过 `tools=[...]` 传入：
+
+- **`google_search`**：使用实时网页结果对响应进行 grounding（`{"type": "google_search"}`），并填充引用和 `response_metadata["grounding_metadata"]`。
+- **`code_execution`**：在服务端沙箱中执行生成的 Python（`{"type": "code_execution"}`），并在 `.content_blocks` 中返回 `code_interpreter` 的 `server_tool_call` 和 `server_tool_result` 块。
+- **`url_context`**：抓取并分析提示中引用的网页（`{"type": "url_context"}`）。
+- **`google_maps`**：将位置查询 grounding 到 Google Maps（`{"type": "google_maps"}`），并提供可选的 `latitude`、`longitude` 和 `enable_widget` 字段。
+- **`file_search`**：从 [File Search](https://ai.google.dev/gemini-api/docs/file-search) 存储中检索段落和文件引用（`{"type": "file_search", "file_search_store_names": [...]}`），并提供可选的 `top_k` 和 `metadata_filter` 字段。包含此工具会将请求路由到 Interactions API。
+- **`mcp_server`**：调用远程 MCP 服务器公开的工具（`{"type": "mcp_server", "name": "...", "url": "..."}`），并提供可选的 `headers` 和 `allowed_tools` 字段（`"allowed_tools": [{"tools": [...]}]`）。`ChatGoogleGenerativeAI` 会从 LangSmith trace 参数中隐去请求头；包含此工具会将请求路由到 Interactions API。
+
+<CodeGroup>
+    ```python Code execution
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    model = ChatGoogleGenerativeAI(
+        model="gemini-4-hydrogen",
+        use_interactions_api=True,
+        output_version="v1",
+    )
+
+    response = model.bind_tools([{"type": "code_execution"}]).invoke(  # [!code highlight]
+        "Use Python to calculate 3^3."
+    )
+    response.content_blocks
+    ```
+
+    ```python Google Search and URL context
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    model = ChatGoogleGenerativeAI(
+        model="gemini-4-hydrogen",
+        use_interactions_api=True,  # [!code highlight]
+        output_version="v1",
+    )
+
+    model_with_tools = model.bind_tools(
+        [
+            {"type": "google_search"},  # [!code highlight]
+            {"type": "url_context"},  # [!code highlight]
+        ]
+    )
+    response = model_with_tools.invoke(
+        "Summarize https://example.com and check who maintains reserved example domains."
+    )
+    response.content_blocks
+    ```
+
+    ```python Google Maps
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    model = ChatGoogleGenerativeAI(
+        model="gemini-4-hydrogen",
+        use_interactions_api=True,
+    )
+
+    model_with_maps = model.bind_tools(
+        [
+            {
+                "type": "google_maps",  # [!code highlight]
+                "latitude": 48.858844,
+                "longitude": 2.294351,
+            }
+        ]
+    )
+    response = model_with_maps.invoke(
+        "Name two Italian restaurants within a 5-minute walk."
+    )
+    response.content_blocks
+    ```
+
+    ```python File Search
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    model = ChatGoogleGenerativeAI(model="gemini-4-hydrogen")
+
+    # file_search routes to the Interactions API without extra flags
+    model_with_files = model.bind_tools(
+        [
+            {
+                "type": "file_search",  # [!code highlight]
+                "file_search_store_names": ["fileSearchStores/my-store-name"],
+                "top_k": 5,
+                "metadata_filter": 'author="Robert Graves"',
+            }
+        ]
+    )
+    response = model_with_files.invoke("Summarize the book 'I, Claudius'.")
+    response.content_blocks
+    ```
+
+    ```python Remote MCP
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    model = ChatGoogleGenerativeAI(
+        model="gemini-4-hydrogen",
+        output_version="v1",
+    )
+
+    # mcp_server routes to the Interactions API and redacts headers in traces
+    model_with_mcp = model.bind_tools(
+        [
+            {
+                "type": "mcp_server",  # [!code highlight]
+                "name": "deployment-tracker",
+                "url": "https://mcp.example.com/mcp",
+                "headers": {"Authorization": "Bearer your-token"},
+                "allowed_tools": [{"tools": ["get_deployment_status"]}],
+            }
+        ]
+    )
+    response = model_with_mcp.invoke("Check the latest deployment status.")
+    response.content_blocks
+    ```
+</CodeGroup>
+
+### 设置服务层级 {#set-a-service-tier}
+
+在初始化时或按请求将 `service_tier`（`"flex"`、`"standard"` 或 `"priority"`）与 `use_interactions_api=True` 一起传入，可为 Interactions 调用选择计费与延迟层级。由于 `service_tier` 在 `generateContent` 和 Interactions API 上都有效，仅设置它不会切换端点。当服务器在已存储的 Interaction 上报告解析后的层级时，`ChatGoogleGenerativeAI` 会将其记录在 `response.response_metadata["service_tier"]` 中。
+
+<CodeGroup>
+    ```python Instantiation
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    model = ChatGoogleGenerativeAI(
+        model="gemini-4-hydrogen",
+        use_interactions_api=True,  # [!code highlight]
+        service_tier="flex",  # [!code highlight]
+    )
+
+    response = model.invoke("Summarize this transcript in three bullet points.")
+    ```
+
+    ```python Invocation
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    model = ChatGoogleGenerativeAI(model="gemini-4-hydrogen")
+
+    response = model.invoke(
+        "Summarize this transcript in three bullet points.",
+        use_interactions_api=True,  # [!code highlight]
+        service_tier="priority",  # [!code highlight]
+    )
+    ```
+</CodeGroup>
+
+有关层级资格和错误行为，请参阅[选择服务层级](#choose-a-service-tier)。
+
+### 运行托管后台智能体 {#run-managed-background-agents}
+
+由服务端托管的 Gemini 智能体（例如 [Deep Research 智能体](https://ai.google.dev/gemini-api/docs/deep-research)，模型 ID 为 `deep-research-preview-04-2026` 和 `deep-research-max-preview-04-2026`）目前处于预览阶段，并且只能在 Interactions API 上运行。
+
+可使用以下选项配置后台智能体运行和模型运行：
+
+- **`agent`**：托管智能体标识符，例如 `"deep-research-preview-04-2026"`。设置 `agent` 会路由到 Interactions API、设置 `store=True`，并为 `deep-research-*` 智能体默认设置 `background=True`。
+- **`agent_config`**：传给智能体的可选配置字典，例如 `{"thinking_summaries": "auto"}` 或 `{"collaborative_planning": True}`。
+- **`background`**：当为 `True` 时，在服务器上异步运行 Interaction。默认情况下，`invoke` 和 `ainvoke` 会轮询，直到 Interaction 达到终止状态，且受 `timeout` 限制（Interactions 请求默认 `600` 秒）。
+- **`polling_interval`**：设置 `interactions.get` 状态检查之间延迟秒数的正浮点数（默认 `2.0`）。可在模型上或按调用配置。
+- **`poll`**：每次调用的布尔值（默认 `True`）。设置 `poll=False` 后，提交后台任务后会立即返回，以便应用程序检查 `response_metadata["interaction_id"]` 和 `response_metadata["status"]`、轮询 `model.client.interactions.get(...)` 或取消运行。
+
+<CodeGroup>
+    ```python Poll until complete
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    research_agent = ChatGoogleGenerativeAI(
+        model="gemini-4-hydrogen",
+        agent="deep-research-preview-04-2026",  # [!code highlight]
+        agent_config={"thinking_summaries": "auto"},
+        background=True,  # [!code highlight]
+        polling_interval=5.0,  # [!code highlight]
+        timeout=900,
+    )
+
+    report = research_agent.invoke("Research the history of Google TPUs.")
+    report.content_blocks
+    ```
+
+    ```python Submit without blocking
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    research_agent = ChatGoogleGenerativeAI(
+        model="gemini-4-hydrogen",
+        agent="deep-research-preview-04-2026",
+        background=True,
+    )
+
+    submitted = research_agent.invoke(
+        "Research the history of Google TPUs.",
+        poll=False,  # [!code highlight]
+    )
+    interaction_id = submitted.response_metadata["interaction_id"]
+    submitted.response_metadata["status"]  # 'in_progress'
+
+    # Poll or cancel using the underlying GenAI client
+    status = research_agent.client.interactions.get(id=interaction_id)
+    if status.status == "in_progress":
+        research_agent.client.interactions.cancel(id=interaction_id)
+    ```
+</CodeGroup>
+
+<Note>
+    `store=True` 时，`interactions.create` 的重试不是幂等操作，可能会创建重复的已存储 Interaction 或后台运行。停止本地流或取消本地轮询不会取消远程后台 Interaction。请直接调用 `client.interactions.cancel(id=interaction_id)` 停止远程运行。
+</Note>
+
+### 比较端点能力 {#compare-endpoint-capabilities}
+
+`ChatGoogleGenerativeAI` 在 Gemini Developer API 和 Gemini Enterprise Agent Platform 上都支持 `generateContent` 和 Interactions API。下表比较这两个端点的关键差异：
+
+| 能力 | `generateContent` | Interactions API（Gemini Developer API） | Interactions API（Gemini Enterprise Agent Platform） |
+|------------|-------------------|-----------------------------------------|-----------------------------------------------------|
+| 区域 | Gemini Enterprise Agent Platform 上的区域端点（默认：`us-central1`）和 `global`；Gemini Developer API 上不支持 | 不适用 | `global`、`us` 或 `eu` |
+| 服务端状态（`previous_interaction_id`） | 不支持 | 支持（`store=True`） | 支持（`store=True`） |
+| 后台执行与托管智能体 | 不支持 | 支持（`background=True`、托管 `agent`） | 支持（`background=True`、托管 `agent`） |
+| 显式 `cached_content` | 支持 | 不支持 | 不支持 |
+| `top_k`、惩罚项、`n > 1` 和 `logprobs` | 支持 | 不支持 | 不支持 |
+| 提示词安全阻断的响应格式 | `response_metadata["prompt_feedback"]`（`block_reason`、`safety_ratings`） | Interaction 状态或 API 错误（无 `prompt_feedback`） | Interaction 状态或 API 错误（无 `prompt_feedback`） |
+| 远程 `mcp_server` 和 `file_search` 工具 | 不支持（当 `use_interactions_api` 为 `None` 时路由到 Interactions API） | 支持 | 取决于 Google Cloud 后端工具的可用性 |
+
+<Note>
+    对 Interactions 内联输入中的外部 `http(s)://` 媒体下载强制实施 50 MiB 大小上限。对于更大的文件，请使用 Gemini [Files API](#file-upload) 或传入 Google Cloud Storage（`gs://`）URI。
+</Note>
+
 ## Token 使用追踪
 
 可以从响应元数据中获取 token 使用信息。
@@ -962,7 +1502,7 @@ Usage Metadata:
 {'input_tokens': 10, 'output_tokens': 24, 'total_tokens': 34, 'input_token_details': {'cache_read': 0}}
 ```
 
-## 选择服务层级
+## 选择服务层级 {#choose-a-service-tier}
 
 服务层级（service tier）决定了请求计费所对应的价格与性能档位。使用 `flex` 可以为对延迟不敏感的任务支付更低费用，使用 `priority` 则可以付出溢价换取更低延迟。省略该参数时，请求会使用 standard 层级。
 
