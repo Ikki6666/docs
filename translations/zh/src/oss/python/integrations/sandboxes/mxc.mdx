@@ -1,0 +1,142 @@
+---
+title: MXCSandbox 集成
+description: 使用 LangChain Python 集成 MXCSandbox 沙箱后端。
+integration:
+  name: MXCSandbox
+  pypi: langchain-mxc
+---
+
+[Microsoft Execution Containers (MXC)](https://github.com/microsoft/mxc) 在由操作系统强制执行的沙箱中运行命令。`MXCSandbox` 是一个 [Deep Agents](/oss/deepagents/overview) backend，它在 agent 运行的机器上通过 MXC 运行 agent 的 shell 命令。与远程沙箱提供商不同，MXC 不会创建单独的机器：agent 在你计算机上的项目文件夹中工作，MXC 将每条命令限制在该文件夹内。
+
+<Note>
+`langchain-mxc` 处于预览阶段。
+</Note>
+
+## 要求
+
+| 操作系统 | 最低版本 |
+| :-- | :-- |
+| Windows 11 | 24H2，build 26100.9278 或更高 |
+| macOS | 15 或更高，Apple silicon |
+| Linux | bubblewrap 0.5 或更高，并支持非特权 user namespaces |
+
+MXC 随 `@microsoft/mxc-sdk` npm 包发布，该包需要 Node.js 24 或更高版本。在 Linux 上，`allow_network=True` 还需要 `slirp4netns`、`iproute2` 和 `iptables`，并且 bubblewrap 无法在默认 Docker 容器内启动。
+
+## 安装
+
+<CodeGroup>
+```bash pip
+pip install langchain-mxc
+```
+
+```bash uv
+uv add langchain-mxc
+```
+</CodeGroup>
+
+全局安装 MXC：
+
+```bash
+npm install -g @microsoft/mxc-sdk
+```
+
+`MXCSandbox` 会在全局 npm 文件夹或 `PATH` 中查找 MXC。要使用其他位置，请传入 `executor_path` 或设置 `MXC_EXECUTOR_PATH` 环境变量。MXC 必须安装在命令可以写入的每个文件夹之外，包括 `root_dir`。
+
+## 创建沙箱 backend
+
+将 backend 指向 agent 应在其工作的项目文件夹。
+
+```python
+from langchain_mxc import MXCSandbox
+
+backend = MXCSandbox(root_dir="./my-project")
+
+result = backend.execute("echo hello")
+print(result.output)
+```
+
+## 与 Deep Agents 一起使用
+
+```python
+from langchain_anthropic import ChatAnthropic
+
+from deepagents import create_deep_agent
+from langchain_mxc import MXCSandbox
+
+backend = MXCSandbox(root_dir="./my-project")
+
+agent = create_deep_agent(
+    model=ChatAnthropic(model="claude-sonnet-4-6"),
+    system_prompt="You are a coding assistant with sandbox access.",
+    backend=backend,
+)
+
+result = agent.invoke(
+    {
+        "messages": [
+            {"role": "user", "content": "Run the test suite and fix any failing tests"}
+        ]
+    }
+)
+```
+
+## 默认策略
+
+默认情况下，agent 运行的每条命令：
+
+- 可以读写 `root_dir` 和一个临时 scratch 文件夹，并读取系统工具链。
+- 不能读取其他任何内容，包括 `~/.ssh` 和 `~/.aws` 等凭据文件夹。
+- 没有网络、窗口系统、剪贴板或输入注入权限。
+- 只获得一组最小环境变量。你的 API keys 不会被传入。
+- 在 120 秒后停止。
+
+如果未安装 MXC，创建 `MXCSandbox` 会抛出错误。如果已安装 MXC 但无法在主机上启动沙箱，`execute` 会返回错误，命令不会运行。`read_file` 和 `write_file` 等文件工具在 agent 自己的进程中运行，而不是在 MXC 中运行，Deep Agents 会将它们限制在 `root_dir` 内。
+
+## 配置策略
+
+```python
+from langchain_mxc import MXCSandbox
+
+backend = MXCSandbox(
+    root_dir="./my-project",
+    read_only_paths=["~/datasets"],
+    read_write_paths=["~/build-cache"],
+    allow_network=True,
+    env={"PYTHONUNBUFFERED": "1"},
+    timeout=300,
+)
+```
+
+| 参数 | 默认值 | 描述 |
+| :-- | :-- | :-- |
+| `root_dir` | 必需 | 项目文件夹。命令从这里开始，并可以读写它。 |
+| `read_only_paths` | `()` | 命令可以读取的额外文件夹。 |
+| `read_write_paths` | `()` | 命令可以读写的额外文件夹。 |
+| `allow_network` | `False` | 允许连接到任何主机的出站连接，包括你的本地网络。 |
+| `allow_ui` | `False` | 允许命令使用窗口系统。 |
+| `clipboard` | `"none"` | 剪贴板访问权限：`"none"`、`"read"`、`"write"` 或 `"all"`。 |
+| `allow_input_injection` | `False` | 允许命令发送合成的键盘和鼠标输入。 |
+| `env` | `None` | 添加到最小沙箱环境的额外环境变量。 |
+| `timeout` | `120` | 命令停止前的秒数。 |
+| `max_output_bytes` | `100_000` | 超过此大小的命令输出会被截断。 |
+| `executor_path` | `None` | MXC executor 的路径。未设置时会自动查找。 |
+
+即使你授予父文件夹，凭据文件夹仍会被阻止。例如，`read_only_paths=["~"]` 不会暴露 `~/.ssh`。要允许其中一个，请直接指定它。Linux 会忽略窗口、剪贴板和输入设置。
+
+## Windows
+
+大多数 Windows 开发者工具（包括 `git`、`node`、PowerShell 和 `pytest`）在启动时会加载窗口系统，因此它们在默认的 `allow_ui=False` 下会失败。Windows 上的编码 agent 通常需要：
+
+```python
+backend = MXCSandbox(root_dir="./my-project", allow_ui=True)
+```
+
+除非你设置它们，否则剪贴板访问和输入注入保持关闭，并且只有在 `allow_ui=True` 时才会生效。
+
+沙箱还会拒绝 `del`、`erase` 和 PowerShell 的 `Remove-Item`，即使在 `root_dir` 内也是如此。Python 的 `os.remove`、`git rm` 和 `rmdir /s /q` 可以正常工作，agent 会被指示改用它们。
+
+## 清理
+
+无需停止或删除任何内容。agent 创建的文件会保留在 `root_dir` 中，`MXCSandbox` 会在 backend 释放时移除其 scratch 文件夹。
+
+另请参阅：[Sandboxes](/oss/deepagents/sandboxes)。

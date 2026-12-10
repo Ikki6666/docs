@@ -1,0 +1,225 @@
+---
+title: 自定义 Agent Server 自动扩缩容
+sidebarTitle: 自动扩缩容覆盖
+icon: "adjustments-horizontal"
+description: 在自托管 LangSmith 上启用自动扩缩容覆盖。为每个 Agent Server deployment 设置 CPU 目标、CPU limit 以及扩容和缩容规则。
+---
+
+自动扩缩容覆盖会改变单个 Agent Server deployment 在启用了 [Agent Server 托管](/langsmith/enable-self-hosted-agent-server) 的 [自托管](/langsmith/self-hosted) LangSmith 上的扩缩容方式。对于每个 deployment，你可以更改 CPU 目标、关闭基于 CPU 的扩缩容或 CPU limit，并设置 HorizontalPodAutoscaler (HPA) 规则，以控制 API server 和 queue worker 扩容和缩容的速度。管理员启用该功能后，创建或编辑 deployment 的用户可以在 UI 中或通过 control plane API 设置覆盖项。未设置覆盖项的 deployment 使用 operator 的默认值。
+
+<Note>
+自动扩缩容覆盖在 [LangSmith Cloud](/langsmith/cloud)、[Hybrid](/langsmith/hybrid) 或 [BYOC](/langsmith/byoc) 上不可用。
+
+此设置与 `uncappedResourcesEnabled` 相互独立，后者会提高 CPU 和内存大小上限，但不会改变自动扩缩容行为。
+</Note>
+
+<Tip>
+关闭覆盖项时，operator 会使用其内置的 CPU 目标（默认是 CPU limit 的 50%）。请参见 [Data plane autoscaling](/langsmith/data-plane#autoscaling)。开启覆盖项时，本页中的字段会替换这些默认值。
+</Tip>
+
+## 要求 {#requirements}
+
+自动扩缩容覆盖需要 Agent Server 托管（`config.deployment.enabled: true`）以及以下最低版本：
+
+| 组件 | 最低版本 |
+| :--- | :--- |
+| LangSmith Helm chart（`langsmith`） | 0.18.0 或更高版本。对于 v0.18 预览版本，需要 0.18.0-rc.43 或更高版本。这些 chart 包含 operator 0.1.64 或更高版本。 |
+| `langgraph-dataplane` Helm chart（仅[其他 data plane](#additional-data-planes)） | 0.2.27 或更高版本，并将 listener 镜像设置为 0.18.14rc1 或更高版本。 |
+
+Helm chart 0.17 及更早版本不包含此功能。
+
+## 启用该功能
+
+自动扩缩容覆盖默认关闭。请仅在 control plane Helm release 上启用该开关：
+
+```yaml
+config:
+  deployment:
+    enabled: true
+    scalingOverridesEnabled: true
+```
+
+这会在 `host-backend` 和其他 LangSmith backend 服务上设置 `ENABLE_LGP_SCALING_OVERRIDES=true`。当 `GET /api/v1/info` 返回 `instance_flags.lgp_scaling_overrides_enabled: true` 时，UI 会显示自动扩缩容控件。
+
+### 推荐的升级顺序
+
+在启用该开关之前，先升级各组件：
+
+<Steps>
+  <Step title="升级 chart，保持开关关闭">
+    升级到[要求](#requirements)中列出的版本。保持 `scalingOverridesEnabled: false`。
+  </Step>
+  <Step title="等待 rollout 完成">
+    等待 CRD、operator、`host-backend` 和 frontend 的 rollout 完成。
+  </Step>
+  <Step title="启用覆盖项">
+    设置 `scalingOverridesEnabled: true` 并再次升级。
+  </Step>
+</Steps>
+
+如果 CRD 或 operator 落后于 control plane API，Kubernetes 会从 LangGraph custom resource 中剥离新字段，或 operator 会忽略这些字段，直到版本对齐。
+
+### 其他 data plane {#additional-data-planes}
+
+如果你使用 `langgraph-dataplane` chart 运行[其他 data plane](/langsmith/enable-self-hosted-agent-server#configure-additional-data-planes)，请仅在 control plane 上设置该开关。`langgraph-dataplane` chart 没有此设置。
+
+将每个其他 data plane 升级到 `langgraph-dataplane` 0.2.27 或更高版本，并将其 listener 镜像设置为 0.18.14rc1 或更高版本。0.2.27 到 0.2.29 的 chart 默认使用 listener 0.16.36 或 0.17.53，这些版本会忽略覆盖字段：
+
+```yaml
+# langgraph-dataplane values
+images:
+  listenerImage:
+    tag: "0.18.14rc1" # or the application version of your control plane
+```
+
+更多信息请参见 [Listener 版本要求](/langsmith/self-hosted-platform-features#listener-version-requirements)。
+
+### 禁用该功能
+
+要关闭该功能，请在 control plane Helm release 上设置 `scalingOverridesEnabled: false` 并升级。
+
+现有 revision 会保留其覆盖项。关闭该开关后：
+
+- **UI**：自动扩缩容控件会被隐藏。你在 UI 中保存的下一个 revision 会移除覆盖项，deployment 会恢复为 operator 的默认值。
+- **Control plane API**：添加或更改覆盖值的请求会返回 `400`。有关哪些请求会被拒绝，请参见 [API 行为](#api-behavior-and-example)。
+
+要在开关仍开启时清除覆盖项，请在 UI 中关闭 **Customize autoscaling** 并保存。使用 API 时，请发送完整的 `resource_spec`，并将全部八个覆盖字段设置为 `null`。
+
+## 在 UI 中配置覆盖项
+
+要在创建 deployment 或新 revision 时自定义自动扩缩容：
+
+1. 打开 container resources 区域，并滚动到 **Autoscaling (optional)**。
+1. 开启 **Customize autoscaling**。
+1. 配置 **API server** 和 **Queue** 两个标签页：
+   - **CPU**：切换 **Scale on CPU**，设置 **CPU target**（当 CPU 扩缩容开启时），并切换 **Set a CPU limit**。关闭 **Set a CPU limit** 会禁用并清除上方 resources 区域中对应的 CPU limit 字段。
+   - **Scale up** 和 **Scale down**：设置 **Stabilization window**、**When limits disagree**，并在 **Limits** 下至少配置一行（**Unit**、**Amount** 和 **Time window**）。
+1. 可选：选择 **Fill empty fields with defaults**，用 operator 的内置默认值填充每个空字段（CPU 目标为 `50%`；扩容为 `0` 秒、`Max`、每 `15` 秒 `100%`；缩容为 `900` 秒、`Min`、每 `120` 秒 `10%`）。
+
+当 **Customize autoscaling** 开启时，两个标签页上的每个必填字段都必须填写后才能提交。表单会一起发送全部八个覆盖字段，或者在自定义关闭时全部省略。
+
+## 字段参考 {#field-reference}
+
+这八个扩缩容覆盖字段位于 `source_config.resource_spec`（v2）和 `container_spec`（v1）中：
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `cpu_scaling_enabled` / `queue_cpu_scaling_enabled` | 必填 boolean。为 `false` 时，移除该组件的 CPU 触发器。若没有其他触发器，operator 会移除 autoscaler，并在配置的 min/max scale 范围内保持当前 replica 数。对于启用了 KEDA 的 queue，queue-depth 触发器仍会保持活动。 |
+| `cpu_target_percent` / `queue_cpu_target_percent` | 从 `1` 到 `100` 的整数。当对应的 `*_cpu_scaling_enabled` 为 `true` 时必填，而为 `false` 时必须为 `null`（或省略）。如果设置了 CPU limit，则它是 CPU limit 的百分比；如果没有 limit，则它是 CPU request 的百分比。会覆盖 operator 默认值（`50%`，或已设置的 `LS_AUTOSCALING_CPU_TARGET_PERCENT_OF_LIMIT`）。 |
+| `cpu_limit_enabled` / `queue_cpu_limit_enabled` | 必填 boolean。为 `false` 时，operator 会为该容器省略 `limits.cpu`，并将 CPU 目标应用到 CPU request。对应的 `cpu_limit` 或 `queue_cpu_limit` 字段必须为 `null`（或省略）。 |
+| `autoscaling_behavior` / `queue_autoscaling_behavior` | 必填对象，包含 `scale_up` 和 `scale_down` 规则（`stabilization_window_seconds`、`select_policy`，以及 `policies` 中至少一个条目）。会覆盖 operator 的默认缩容行为，以及任何 operator 范围的 `--autoscaling-scale-down-stabilization-seconds` flag。 |
+
+Queue 字段相互独立，不会在 control plane API 中继承 API server 的值。请显式设置两侧。
+
+`autoscaling_behavior` 和 `queue_autoscaling_behavior` 的校验规则：
+
+- **`stabilization_window_seconds`**：从 `0` 到 `3600`（一小时）的整数。
+- **`select_policy`**：`"Max"`、`"Min"` 或 `"Disabled"` 之一。
+- **`policies`**：非空 policy 对象列表，每个对象都包含 `type`（`"Pods"` 或 `"Percent"`）、`value`（`1` 到 `1000`）和 `period_seconds`（`1` 到 `1800`）。
+- **Unknown keys**：API 会拒绝未知键（包括 Kubernetes HPA 的 `tolerance`）。
+
+## API 行为与示例 {#api-behavior-and-example}
+
+[control plane API](/langsmith/api-ref-control-plane) 会对覆盖字段应用以下规则：
+
+- **全有或全无**：如果将任一覆盖字段设置为非 null 值，请按[字段参考](#field-reference)所述设置全部八个字段。不完整的请求会返回 `400`，并列出缺失或无效的字段。
+- **功能关闭**：`POST /v2/deployments` 和 `POST /v2/deployments/{deployment_id}/revisions` 会拒绝任何非 null 的覆盖字段。`PATCH /v2/deployments/{deployment_id}` 会拒绝与已存储值不同的覆盖值。两者都会返回 `400`（`Scaling overrides (...) are not enabled on this control plane`）。`PATCH` 仍可重新发送未更改的已存储值，或将全部八个字段设置为 `null` 来清除它们。
+- **`PATCH` 会替换整个 `resource_spec`**：省略的字段会重置为默认值，包括 Redis 和 PostgreSQL 规格、`volumes`、`volume_mounts`、`sidecars` 和 `service_account_name`。更多信息请参见 [Resource spec](/langsmith/api-ref-control-plane#resource-spec)。
+
+要使用 `PATCH` 为现有 deployment 添加覆盖项：
+
+1. 调用 `GET /v2/deployments/{deployment_id}`，并从响应中复制 `source_config.resource_spec`。
+1. 将八个覆盖字段添加到该对象中。保留所有其他字段。
+1. 将完整对象作为 `source_config.resource_spec` 在 `PATCH /v2/deployments/{deployment_id}` 中发送。
+
+以下示例只展示八个覆盖字段，而不是完整的 `resource_spec`。它把 API server 的 CPU 目标设置为 80%，并为 queue worker 关闭 CPU 扩缩容和 CPU limit。KEDA 的 queue-depth 扩缩容会保持活动。由于 `queue_cpu_limit_enabled` 为 `false`，还需在完整 `resource_spec` 中将 `queue_cpu_limit` 设置为 `null`。
+
+```json
+{
+  "cpu_scaling_enabled": true,
+  "cpu_target_percent": 80,
+  "cpu_limit_enabled": true,
+  "autoscaling_behavior": {
+    "scale_up": {
+      "stabilization_window_seconds": 0,
+      "select_policy": "Max",
+      "policies": [
+        { "type": "Percent", "value": 100, "period_seconds": 15 }
+      ]
+    },
+    "scale_down": {
+      "stabilization_window_seconds": 1800,
+      "select_policy": "Min",
+      "policies": [
+        { "type": "Percent", "value": 10, "period_seconds": 120 }
+      ]
+    }
+  },
+  "queue_cpu_scaling_enabled": false,
+  "queue_cpu_target_percent": null,
+  "queue_cpu_limit_enabled": false,
+  "queue_autoscaling_behavior": {
+    "scale_up": {
+      "stabilization_window_seconds": 0,
+      "select_policy": "Max",
+      "policies": [
+        { "type": "Percent", "value": 100, "period_seconds": 15 }
+      ]
+    },
+    "scale_down": {
+      "stabilization_window_seconds": 300,
+      "select_policy": "Min",
+      "policies": [
+        { "type": "Percent", "value": 10, "period_seconds": 120 }
+      ]
+    }
+  }
+}
+```
+
+## 检查集群策略 {#check-cluster-policies}
+
+deployment namespace 中的 Kubernetes 策略可能会阻止某些覆盖项。在禁用 CPU limit，或为 queue worker 关闭 CPU 扩缩容并仅依赖 queue-depth 扩缩容之前，请先检查这些策略：
+
+| 集群策略 | 影响 |
+| :--- | :--- |
+| 设置 `limits.cpu` 的 `ResourceQuota` | Kubernetes 会拒绝没有 CPU limit 的 pod（`must specify limits.cpu`）。将 `cpu_limit_enabled` 或 `queue_cpu_limit_enabled` 设置为 `false` 会阻止新 pod 启动，revision 会停滞在 `DEPLOYING` 或 `QUEUED`。 |
+| 带默认 CPU limit 的 `LimitRange` | 准入控制会向任何没有 CPU limit 的容器添加 namespace 默认 limit。即使 `cpu_limit_enabled` 为 `false`，该容器仍会保留 CPU limit。 |
+| 阻止访问 `keda` namespace 的 `NetworkPolicy` | KEDA 无法通过端口 `5432` 访问 deployment 的 PostgreSQL 来读取 queue depth。`ScaledObject` 会报告 `KEDAScalerFailed`，queue worker 会停止按 queue depth 扩缩容。API server 的 CPU 扩缩容仍会正常工作。要修复此问题，请允许来自 `keda` namespace、目标 TCP 端口 `5432` 的 ingress。 |
+
+如果你使用[参考 Terraform modules](/langsmith/self-host-terraform)安装，请检查是否存在这些策略：
+
+- **GCP**：`langsmith-default` NetworkPolicy 只允许来自 LangSmith 和 Envoy Gateway namespace 的流量，因此会阻止 KEDA。请为 `keda` namespace 添加针对端口 `5432` 的 ingress 规则。
+- **Azure**：早于 v0.17.54 的 module 会创建设置 CPU limit 的 `ResourceQuota` 和带默认 limit 的 `LimitRange`。早于 v0.17.59 的 module 不允许 KEDA 访问端口 `5432`。请升级 module，或对集群做同样的更改。
+
+## 故障排查
+
+| 现象 | 可能原因 |
+| :--- | :--- |
+| UI 中没有自动扩缩容控件 | `scalingOverridesEnabled` 为 `false`，或者安装是 LangSmith Cloud、Hybrid 或 BYOC。请在打开 revision modal 之前等待 `/api/v1/info` 加载完成。 |
+| 保存时返回 `400` | 功能已关闭；并非全部八个覆盖字段都已设置；在 `cpu_limit_enabled` 为 `false` 时设置了 `cpu_limit`；或在 `cpu_scaling_enabled` 为 `false` 时设置了 `cpu_target_percent`。 |
+| 覆盖项已保存但没有效果 | operator 早于 `0.1.64`，LangGraph CRD 已过期，或 data-plane listener 镜像早于 `0.18.14rc1`。 |
+| 禁用 CPU limit 后 revision 一直无法完成 | 设置 `limits.cpu` 的 namespace `ResourceQuota` 会拒绝创建 pod。请检查 deployment pod 的 Kubernetes events。参见[检查集群策略](#check-cluster-policies)。 |
+| Queue 扩缩容失败，或 `ScaledObject` 报告 `KEDAScalerFailed` | KEDA 无法通过端口 `5432` 访问 PostgreSQL，通常是因为 `NetworkPolicy`。参见[检查集群策略](#check-cluster-policies)。 |
+
+## 验证
+
+在 control plane namespace 中运行以下命令，以确认该开关已生效：
+
+```bash
+# Find the host-backend Deployment (usually <helm-release>-langsmith-host-backend)
+kubectl get deploy -n <namespace> | grep host-backend
+
+# Confirm the environment variable on the control plane
+kubectl exec -n <namespace> deploy/<helm-release>-langsmith-host-backend -- printenv ENABLE_LGP_SCALING_OVERRIDES
+
+# Confirm the flag the UI reads (/api/v1/info is unauthenticated unless FF_INFO_ENDPOINT_AUTH_REQUIRED is set)
+curl -sS https://<host>/api/v1/info | jq '.instance_flags.lgp_scaling_overrides_enabled'
+```
+
+## 另请参阅
+
+- [启用 Agent Server 托管](/langsmith/enable-self-hosted-agent-server)
+- [为规模配置 Agent Server](/langsmith/agent-server-scale)
+- [Self-hosted 平台特性](/langsmith/self-hosted-platform-features)
+- [Control plane API](/langsmith/api-ref-control-plane#resource-spec)

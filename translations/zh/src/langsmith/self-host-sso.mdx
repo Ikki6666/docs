@@ -73,7 +73,7 @@ config:
 1. 选择 **Save**。
 
 <Warning>
-LangSmith 会根据身份提供方返回的 subject（`sub`）claim 将每位成员匹配到其账户。只有当新的身份提供方发送与之前相同的 `sub` 时，成员才能保留其账户。否则，在其登录被重置之前，他们将无法登录。
+LangSmith 会根据身份提供方返回的 subject（`sub`）claim 将每位成员匹配到其账户。只有当新的身份提供方发送与之前相同的 `sub` 时，成员才能保留其账户。否则，在你[将他们迁移到新的身份提供方](#move-members-to-a-new-identity-provider)之前，他们将无法登录。
 </Warning>
 
 ### 从损坏的身份提供方恢复 {#recover-from-a-broken-identity-provider}
@@ -87,6 +87,64 @@ platformBackend:
       - name: OAUTH_IGNORE_STORED_IDP_CONFIG
         value: "true"
 ```
+
+## 将成员迁移到新的身份提供方 {#move-members-to-a-new-identity-provider}
+
+如果新的身份提供方为某位成员发送的 `sub` 不同，请将该成员的 SCIM `externalId` 设置为新值。该成员下次登录时就会进入其现有账户，并保留相同的组织和 workspace 访问权限。
+
+开始之前，你需要：
+
+- 一个 [SCIM bearer token](/langsmith/user-management#step-3-generate-scim-bearer-token)。SCIM API 要求使用带 client secret 的 OAuth，而不是 [PKCE](#pkce-流程已弃用)。你不需要在身份提供方中连接 SCIM。
+- 每位成员在新身份提供方中的 `sub`。如果 [`ISSUER_SUB_CLAIM_OVERRIDES`](#覆盖-sub-claim) 适用于新的 issuer，请改用该 claim。例如，Microsoft Entra ID 默认使用 `oid`。
+
+该成员必须仍属于该组织。请在切换之后、成员通过新的身份提供方登录之前更新成员。更新之后，成员将无法再通过之前的身份提供方登录。如果新的身份提供方还更改了成员的邮箱，那么在更新前登录会创建一个单独的账户，更新操作无法修复该问题。
+
+以下示例使用 `LANGSMITH_URL` 表示你的 LangSmith URL，例如 `https://langsmith.yourdomain.com`，并使用 `SCIM_TOKEN` 表示 SCIM bearer token。
+
+要更新一位成员：
+
+1. 按邮箱查找该成员的 SCIM ID：
+
+    ```bash
+    curl -G "$LANGSMITH_URL/scim/v2/Users" \
+      -H "Authorization: Bearer $SCIM_TOKEN" \
+      --data-urlencode 'filter=userName eq "alice@example.com"'
+    ```
+
+    `Resources` 中的 `id` 字段是 SCIM ID，而不是 LangSmith 用户 ID。
+
+1. 将该成员的 `externalId` 设置为其新的 `sub`：
+
+    ```bash
+    curl -X PATCH "$LANGSMITH_URL/scim/v2/Users/$SCIM_ID" \
+      -H "Authorization: Bearer $SCIM_TOKEN" \
+      -H "Content-Type: application/scim+json" \
+      -d '{
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [{"op": "replace", "path": "externalId", "value": "<new-sub>"}]
+      }'
+    ```
+
+要更新多位成员，请对包含 `email,new_sub` 行的 CSV 文件的每一行运行相同的两个请求。`email` 是成员在 LangSmith 中的邮箱，可能与新身份提供方发送的邮箱不同。该脚本需要 `jq`。
+
+```bash
+while IFS=, read -r email new_sub || [ -n "$email" ]; do
+  new_sub=${new_sub%$'\r'}
+  scim_id=$(curl -sG "$LANGSMITH_URL/scim/v2/Users" \
+    -H "Authorization: Bearer $SCIM_TOKEN" \
+    --data-urlencode "filter=userName eq \"$email\"" | jq -r '.Resources[0].id // empty')
+  if [ -z "$scim_id" ]; then
+    echo "not found: $email"
+    continue
+  fi
+  curl -s -o /dev/null -w "$email %{http_code}\n" -X PATCH "$LANGSMITH_URL/scim/v2/Users/$scim_id" \
+    -H "Authorization: Bearer $SCIM_TOKEN" \
+    -H "Content-Type: application/scim+json" \
+    -d "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":[{\"op\":\"replace\",\"path\":\"externalId\",\"value\":\"$new_sub\"}]}"
+done < members.csv
+```
+
+如果你的身份提供方通过 SCIM 向 LangSmith 预配用户，其下一次同步可能会为你更新 `externalId`。运行脚本之前，请先检查几位成员。
 
 ## Provider setup
 

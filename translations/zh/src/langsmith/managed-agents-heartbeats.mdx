@@ -1,0 +1,279 @@
+---
+title: 运行每位用户的 heartbeat
+sidebarTitle: Heartbeats
+description: 按固定节奏为每个人唤醒，检查待处理工作，并且除非需要采取行动，否则保持静默。
+---
+
+import ManagedDeepAgentsPublicBetaNote from '/snippets/langsmith/managed-agents-public-beta-note.mdx';
+
+始终在线的 assistant 通常需要按固定节奏为每个人唤醒，以检查未完成工作、查看已连接的 tools 或发现阻塞项。无需为每项任务创建单独的 schedule，而是给每个人一个共享的周期性检查。
+
+Heartbeat 会以该人的身份（使用其自己的 memory 和 tool connections）按固定间隔在后台运行，并且除非有值得告知该人的内容，否则保持静默。每个人第一次给托管 agent 发消息时，都会自动获得自己的 heartbeat。
+
+<ManagedDeepAgentsPublicBetaNote />
+
+## 工作原理
+
+| 组成部分 | 所在位置 | 用途 |
+| --- | --- | --- |
+| **Heartbeat middleware** | `middleware/heartbeat.{py,ts}` | 自动确保每个人在第一次发送 Slack DM 时拥有一个周期性 schedule。 |
+| **DM 作用域的 factory** | `agent.{py,ts}` | 通过 `SlackChannelAddress` 在实时 Slack 私信和定时 DM run 上挂载 [user memory](/langsmith/managed-agents-memory)。 |
+| **默认静默的 prompt** | `instructions.md` 或 [skill](/langsmith/managed-agents-skills) | 定义每次 tick 检查什么，并让静默 run 不向 Slack 发布内容。 |
+
+## 为每个用户配置一个 heartbeat
+
+添加 [middleware](/langsmith/managed-agents-middleware)，确保每个人在 Slack 私信中拥有一个由用户拥有的每小时 heartbeat。将 `key` 设为 `"do_nothing"` 可使 schedule 创建幂等：
+
+<Note>
+此示例需要 `managed-deepagents` 0.11 或更高版本以及匹配的 `mda` CLI。
+</Note>
+
+:::python
+```python middleware/heartbeat.py expandable
+from langchain.agents.middleware import AgentMiddleware, AgentState
+from langgraph.runtime import Runtime
+from managed_deepagents import ManagedRuntime, SlackChannelAddress
+
+HEARTBEAT_PROMPT = (
+    "Hourly heartbeat: inspect pending work in /memories/user/ and check "
+    "connected tools for changes. Report meaningful progress, completion, or "
+    "a blocker. Otherwise reply exactly [quiet]."
+)
+
+
+class HeartbeatMiddleware(AgentMiddleware):
+    def __init__(self, prompt: str = HEARTBEAT_PROMPT, cron: str = "0 * * * *") -> None:
+        super().__init__()
+        self.prompt = prompt
+        self.cron = cron
+
+    async def abefore_agent(
+        self, state: AgentState, runtime: Runtime
+    ) -> None:
+        if not isinstance(runtime, ManagedRuntime):
+            return None
+        principal = runtime.server_info.principal if runtime.server_info else None
+        origin = runtime.thread.origin
+        address = origin.channel.address if origin else None
+        event = origin.channel.event if origin else None
+        if (
+            principal is None
+            or principal.kind != "person"
+            or not isinstance(address, SlackChannelAddress)
+            or not address.conversation_id.startswith("D")
+            or event is None
+            or event["type"] != "message"
+        ):
+            return None
+        await runtime.schedules.create(
+            owner={"type": "user"},
+            cron=self.cron,
+            timezone="UTC",
+            new_thread=True,
+            prompt=self.prompt,
+            key="heartbeat",
+            if_exists="do_nothing",
+        )
+        return None
+```
+:::
+
+:::js
+安装 middleware 和模型包：
+
+```bash
+npm install langchain @langchain/openai
+```
+
+```ts middleware/heartbeat.ts expandable
+import { createMiddleware } from "langchain";
+import type { ManagedRuntime } from "managed-deepagents";
+
+const DEFAULT_HEARTBEAT_PROMPT =
+  "Hourly heartbeat: inspect pending work in /memories/user/ and check connected tools for changes. Report meaningful progress, completion, or a blocker. Otherwise reply exactly [quiet].";
+
+export function createHeartbeatMiddleware(
+  prompt = DEFAULT_HEARTBEAT_PROMPT,
+  cron = "0 * * * *",
+) {
+  return createMiddleware({
+    name: "HeartbeatMiddleware",
+    beforeAgent: async (_state, runtime) => {
+      const managed = runtime as ManagedRuntime;
+      const principal = managed.serverInfo?.principal;
+      const channel = managed.thread?.origin?.channel;
+      const address = channel?.address;
+      if (
+        principal?.kind !== "person" ||
+        address?.provider !== "slack" ||
+        !address.conversationId.startsWith("D") ||
+        channel?.event?.type !== "message"
+      ) {
+        return;
+      }
+      await managed.schedules!.create({
+        owner: { type: "user" },
+        cron,
+        timezone: "UTC",
+        newThread: true,
+        prompt,
+        key: "heartbeat",
+        ifExists: "do_nothing",
+      });
+    },
+  });
+}
+```
+:::
+
+:::python
+检查 `event["type"] == "message"` 会跳过定时 run 和 interrupt resume。检查 `conversation_id` 是否以 `"D"` 开头，会跳过共享 channel 和群组私信。
+:::
+
+:::js
+检查 `channel?.event?.type === "message"` 会跳过定时 run 和 interrupt resume。检查 `conversationId` 是否以 `"D"` 开头，会跳过共享 channel 和群组私信。
+:::
+
+每个 tick 都是一次 model run，因此每小时 heartbeat 会为每位发送私信的人每天增加 24 次 run，即使处于静默状态也是如此。要减少用量，请降低 cron 频率，或将创建推迟到该人选择启用之后。
+
+## 配置 Slack、user memory 和 agent factory
+
+启用一个 [Slack channel](/langsmith/managed-agents-channels-slack#add-a-slack-channel) 并关闭工作状态（这样 `[quiet]` tick 不会显示），然后在项目根目录声明 user memory：
+
+:::python
+```python channels/slack.py
+from managed_deepagents import channels
+
+channel = channels.slack(
+    name="Heartbeat Agent",
+    status=False,
+)
+```
+
+```python memory.py
+from managed_deepagents import MemoryLayer, define_memory
+
+memory = define_memory(user=MemoryLayer())
+```
+:::
+
+:::js
+```ts channels/slack.ts
+import { channels } from "managed-deepagents";
+
+export const channel = channels.slack({
+  name: "Heartbeat Agent",
+  status: false,
+});
+```
+
+```ts memory.ts
+import { defineMemory, memoryLayer } from "managed-deepagents";
+
+export const memory = defineMemory({ user: memoryLayer() });
+```
+:::
+
+Scheduled runs 不携带实时 Slack 事件，因此默认 memory 访问会在这些 run 上拒绝 user memory。使用 [agent factory](/langsmith/managed-agents-agent-definition#select-configuration-per-run)，在 thread 的 [channel address](/langsmith/managed-agents-runtime#channel) 是 Slack 私信时挂载 user memory，包括定时 run：
+
+:::python
+安装模型 provider 包（factory 定义不会自动安装 provider 包）：
+
+```bash
+uv add langchain-openai
+```
+
+```python agent.py expandable
+from managed_deepagents import (
+    ManagedServerRuntime,
+    MemoryLayer,
+    SlackChannelAddress,
+    define_deep_agent,
+    define_memory,
+)
+
+from middleware.heartbeat import HeartbeatMiddleware
+
+
+def is_slack_dm(runtime: ManagedServerRuntime) -> bool:
+    origin = runtime.thread.origin if runtime.thread else None
+    address = origin.channel.address if origin else None
+    return isinstance(address, SlackChannelAddress) and address.conversation_id.startswith("D")
+
+
+def agent(runtime: ManagedServerRuntime):
+    extra = (
+        {"memory": define_memory(user=MemoryLayer())}
+        if is_slack_dm(runtime)
+        else {}
+    )
+    return define_deep_agent(
+        name="heartbeat-agent",
+        model="openai:gpt-6.1-sol",
+        middleware=[HeartbeatMiddleware()],
+        **extra,
+    )
+```
+:::
+
+:::js
+```ts agent.ts expandable
+import {
+  defineDeepAgent,
+  defineMemory,
+  memoryLayer,
+  type ManagedServerRuntime,
+} from "managed-deepagents";
+
+import { createHeartbeatMiddleware } from "./middleware/heartbeat";
+
+function isSlackDm(runtime: ManagedServerRuntime): boolean {
+  const address = runtime.thread?.origin?.channel.address;
+  return (
+    address?.provider === "slack" && address.conversationId.startsWith("D")
+  );
+}
+
+export function agent(runtime: ManagedServerRuntime) {
+  return defineDeepAgent({
+    name: "heartbeat-agent",
+    model: "openai:gpt-6.1-sol",
+    middleware: [createHeartbeatMiddleware()],
+    memory: isSlackDm(runtime)
+      ? defineMemory({ user: memoryLayer() })
+      : undefined,
+  });
+}
+```
+:::
+
+在 Slack 私信之外省略 `memory` 会保留默认访问规则：共享 channel 仍然被拒绝，而经过验证的 Studio session 仍会为本地测试挂载 user memory。
+
+在 `instructions.md` 中添加默认静默指导：
+
+```markdown instructions.md
+# Heartbeat agent
+
+Middleware manages one recurring personal heartbeat. On each heartbeat tick,
+post a short DM only when there is meaningful progress, a completion, or a
+blocker needing the person. Otherwise reply exactly `[quiet]`.
+```
+
+当回复内容恰好为 `[quiet]` 时，不会向 Slack 发布任何内容。
+
+## 试用
+
+[部署该 agent](/langsmith/managed-agents-deploy) 并在 Slack 中向其发送私信。确认 middleware 创建了一个由你拥有的 `heartbeat` schedule，并验证静默 tick 不会向 Slack 发布任何内容。
+
+## 扩展该模式
+
+- 将此 heartbeat 与 [Goals](/langsmith/managed-agents-goal-oriented) 配合，让每个 tick 检查 `/memories/user/goals/` 并自动推进多轮工作。
+- 添加一个限速的 proactivity 文件（`/memories/user/proactivity.md`），让 heartbeat 以 24 小时上限和静默后 7 天退避的规则，偶尔主动提出建议。
+- 从同一个共享的按用户 schedules middleware 同时配置 `heartbeat` 和 [Dreaming](/langsmith/managed-agents-dreaming)。
+
+## 另请参阅
+
+- [Goals](/langsmith/managed-agents-goal-oriented)：使用 heartbeat 强制执行多轮目标文件。
+- [Dreaming](/langsmith/managed-agents-dreaming)：将按用户 schedules 与夜间 memory 整合配合使用。
+- [Schedules](/langsmith/managed-agents-schedules)：配置带 key 的幂等 runtime schedules。
+- [Middleware](/langsmith/managed-agents-middleware)：为 agent 添加自定义生命周期 hook。
