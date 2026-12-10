@@ -1,0 +1,404 @@
+---
+title: 将 Managed Agent 连接到 Slack
+sidebarTitle: Slack
+description: 从 Slack 消息启动 LangSmith Managed Agents runs，并将响应发送到 Slack 会话。
+---
+
+import ManagedDeepAgentsPublicBetaNote from '/snippets/javascript/langsmith/managed-agents-public-beta-note.mdx';
+
+Slack channel 让人们可以通过 app mention、私信（DM）和活跃 Slack thread 中的回复来调用托管 agent。LangSmith Managed Agents 验证 Slack 事件，把每个会话映射到一个 thread，以解析出的调用方身份运行 agent，并将响应发送回 Slack。
+
+Managed Agents 会创建并配置将 Slack 连接到已部署的 agent 所需的资源。在 agent 项目中添加 channel 声明，然后部署。
+
+<ManagedDeepAgentsPublicBetaNote />
+
+## 项目结构
+
+
+
+```text
+my-agent/
+  agent.ts
+  channels/
+    slack.ts
+```
+
+
+## 添加 Slack channel
+
+一个 managed agent deployment 只支持一个 Slack channel。
+
+
+
+Channel 声明位于 `channels/slack.ts`。
+
+
+要在创建项目时包含 Slack，请传入 `--channel slack`：
+
+
+
+<CodeGroup>
+    ```bash npm
+    npx managed-deepagents init my-agent --channel slack
+    ```
+
+    ```bash pnpm
+    pnpm dlx managed-deepagents init my-agent --channel slack
+    ```
+
+    ```bash bun
+    bunx managed-deepagents init my-agent --channel slack
+    ```
+</CodeGroup>
+
+
+要将 Slack 添加到现有项目，请从项目根目录运行 channel 初始化命令：
+
+
+
+<CodeGroup>
+    ```bash npm
+    npx mda channels init slack
+    ```
+
+    ```bash pnpm
+    pnpm exec mda channels init slack
+    ```
+
+    ```bash bun
+    bunx mda channels init slack
+    ```
+</CodeGroup>
+
+
+
+
+```ts channels/slack.ts
+import { channels } from "managed-deepagents";
+
+export const channel = channels.slack();
+```
+
+
+## 配置 agent 在 Slack 中的外观
+
+编辑 channel 声明来控制 agent 在 Slack 中的显示方式。
+
+<ParamField path="name" type="string">
+  Agent 在 Slack 中的名称。名称必须包含 1–35 个字符，可以包含字母、数字、空格、下划线、连字符和句点。不能以空格或连字符开头或结尾。
+</ParamField>
+
+<ParamField path="description" type="string">
+  Agent 功能的描述。描述最多可包含 139 个字符。
+</ParamField>
+
+<ParamField path="icon" type="string">
+  Slack 中显示的 agent 图标的路径，相对于 `channels/` 目录。图标必须是 512×512 像素、不超过 1 MB 的 PNG 文件。如果省略该参数，LangSmith Managed Agents 会为你生成一个图标。
+</ParamField>
+
+
+
+<ParamField path="backgroundColor" type="string">
+  Agent 图标背后的背景色，为六位十六进制颜色，例如 `#1d4ed8`。
+</ParamField>
+
+
+例如，把图标放在 channel 声明旁边：
+
+
+
+```text
+my-agent/
+  agent.ts
+  channels/
+    slack.ts
+    support-agent.png
+```
+
+```ts channels/slack.ts
+import { channels } from "managed-deepagents";
+
+export const channel = channels.slack({
+  name: "Support Agent",
+  description: "Answers customer questions about orders and returns",
+  icon: "support-agent.png",
+  backgroundColor: "#1d4ed8",
+});
+```
+
+
+### 配置哪些消息可以启动 runs
+
+
+
+<ParamField path="triggerMode" type="string" default="mention">
+  哪些 channel 消息可以启动 agent runs。DM 始终会启动 runs。
+
+  - **`"mention"`**：仅 mention agent 的消息。
+  - **`"thread"`**：一次 mention 之后，该 thread 中的每条后续回复。
+  - **`"all"`**：agent 所在 channel 中的每条消息。
+</ParamField>
+
+<ParamField path="allowBotTriggers" type="boolean" default="false">
+  来自其他 Slack bot 的消息是否可以启动 agent runs。
+</ParamField>
+
+
+在 `thread` 和 `all` 模式下，agent 也会收到并非发给它的消息。如果 agent 恰好回复 `[quiet]`，该 run 不会发布任何内容。请在 agent 的 instructions 中告诉它，在没有可补充的内容时回复 `[quiet]`。
+
+## 对启动 run 的消息做出反应
+
+当 run 接收一条入站消息时，agent 会用 emoji 对它做出反应，让发送者在 agent 有话要说之前就知道消息已被看到。该反应不会阻塞或延迟回复。
+
+默认情况下每条消息使用相同的 emoji。传入一个函数来逐条消息选择 emoji：
+
+
+
+<ParamField path="reactions" type="false | string | function" default='"eyes"'>
+  传入 `false` 关闭反应，传入 Slack emoji 短名称以改用该 emoji，或传入一个接收 `{ text }` 并返回短名称的函数。该函数可以返回 promise。
+</ParamField>
+
+```typescript
+import { channels } from "managed-deepagents";
+
+export const channel = channels.slack({
+  name: "Support Bot",
+  reactions: ({ text }) => (text.includes("broken") ? "bug" : "eyes"),
+});
+```
+
+
+返回不带两侧冒号的 Slack 短名称。Slack 无法识别的名称会被选中但永远不会出现，因此反应只是缺失。抛出异常的 chooser、耗时超过五秒的 chooser，或返回其他任何内容的 chooser 都会回退到默认 emoji，无论如何 run 都会继续。
+
+### 使用 decision model 选择 emoji
+
+[Decision model](/langsmith/llm-gateway-decision-models) 对一组固定的选项打分并用其中一个 key 回答，因此反应能反映消息内容，而且没有需要解析的回复。答案始终是你提供的选项之一。`TypeSafeClassifier`（[Python](/oss/python/integrations/providers/typesafe)、[JavaScript](/oss/javascript/integrations/providers/typesafe)）将其暴露为一个 `Runnable`，并在 LangSmith 中记录 traces 和 token 用量。
+
+
+
+```bash
+npm install @langchain/typesafe
+```
+
+```typescript
+import { TypeSafeClassifier } from "@langchain/typesafe";
+import { channels } from "managed-deepagents";
+
+// The description is what the model matches on, so describe the situation
+// rather than the picture. Keep an option for anything unremarkable.
+const VOCABULARY = {
+  bug: "A defect or incorrect behaviour.",
+  rotating_light: "A declared incident or outage.",
+  mag: "A code review, pull request, or diff to look at.",
+  hourglass: "Waiting on someone or something else; blocked.",
+  speech_balloon: "A question, or a request to explain something.",
+  wave: "A greeting or hello.",
+  eyes: "Anything that does not clearly fit another option.",
+};
+
+let cached: TypeSafeClassifier | undefined;
+const classifier = () =>
+  (cached ??= new TypeSafeClassifier({
+    model: "typesafe/jev-latest",
+    timeout: 5_000,
+  }));
+
+export const channel = channels.slack({
+  name: "Support Bot",
+  reactions: async ({ text }) => {
+    const response = await classifier().invoke({
+      state: text.slice(0, 2000),
+      questions: {
+        emoji: {
+          type: "choice",
+          instructions: "Which emoji best acknowledges this message?",
+          criteria: VOCABULARY,
+        },
+      },
+    });
+    const emoji = response.choices.emoji;
+    // Below this the model has no real view, so prefer a generic reaction.
+    return emoji.confidence >= 0.25 ? emoji.choice : "eyes";
+  },
+});
+```
+
+
+两者都在首次使用时构建 classifier，而不是在 import 时构建，因为部署会 import 这个模块来读取 channel 声明，而 classifier 构造时需要 key。
+
+在 deployment 上设置 `TYPESAFE_API_KEY`。要改为通过 LLM Gateway 路由，请设置 `TYPESAFE_BASE_URL=https://gateway.smith.langchain.com`，并使用 workspace 范围的 LangSmith API key，其中 `TYPESAFE_API_KEY` 存放在你 workspace 的 [provider secrets](/langsmith/llm-gateway-provider-authentication#add-a-provider-key) 中。
+
+## 显示 run 进度
+
+在 run 运行期间，Slack 会显示工作状态。启用了 Slack agent view 的 app 还会显示 Stop 按钮。选择 Stop 可取消该会话中的所有 runs。在 channel 声明中使用 `status`，可将默认的工作提示语替换为状态行或计划。
+
+LangSmith 管理的 app 已启用 agent view。对于你自己的 app，请开启 Agents & AI Apps 并添加 `assistant:write` scope，以显示 Stop 按钮。
+
+<Note>
+自定义 Slack 状态和 Stop 按钮需要 `managed-deepagents>=0.10.0`。`status` API 为实验性功能，可能会在次版本中变更。
+</Note>
+
+
+
+传入字符串（例如 `status: "is on it"`）可为整个 run 显示同一行状态。传入列表可显示计划步骤：
+
+```typescript channels/slack.ts
+import { channels } from "managed-deepagents";
+
+export const channel = channels.slack({
+  status: [
+    "Read the issue",
+    { title: "Search", status: "in_progress" },
+    { title: "Answer" },
+  ],
+});
+```
+
+
+每个步骤可以是一个标题字符串，或一个包含 `title` 和可选 `status` 的对象。步骤状态默认为 `pending`。支持的值包括 `pending`、`in_progress`、`complete` 和 `error`。
+
+启用了 Slack agent view 的 app 会在回复上方将自定义状态显示为计划。状态行会成为计划标题，步骤会成为任务。其他 app 会将状态行或第一个未完成的步骤显示为 thread 状态。
+
+要根据 agent 的状态更新进度，请传入函数而不是固定值。该函数会在 run 开始时、模型调用前后，以及模型或 tool 调用期间每四秒收到一次 `{"state": ...}`。它可以是同步或异步的。
+
+
+
+返回 `null` 可保持当前状态。函数抛出异常、耗时超过一秒或返回无效值时，状态也会保持不变。
+
+
+### 隐藏 run 进度
+
+<Note>
+隐藏 Slack 状态和 Stop 按钮需要 `managed-deepagents>=0.10.3`。
+</Note>
+
+
+
+设置 `status: false` 可同时隐藏工作状态和 Stop 按钮：
+
+```typescript channels/slack.ts
+import { channels } from "managed-deepagents";
+
+export const channel = channels.slack({ status: false });
+```
+
+
+最终回复、错误和审批请求仍会显示。
+
+## 部署 agent
+
+首次部署时，请为该 channel 选择 Slack app。后续部署会复用已注册的 app。
+
+<Note>
+Slack app 选择以及 `MDA_SLACK_BOT_TOKEN` 和 `MDA_SLACK_SIGNING_SECRET` 环境变量需要 LangSmith Managed Agents v0.10.0 或更高版本。
+</Note>
+
+<Steps>
+  <Step title="部署你的 agent">
+    从项目根目录运行部署命令：
+
+
+
+    <CodeGroup>
+        ```bash npm
+        npx mda deploy
+        ```
+
+        ```bash pnpm
+        pnpm exec mda deploy
+        ```
+
+        ```bash bun
+        bunx mda deploy
+        ```
+    </CodeGroup>
+
+  </Step>
+  <Step title="选择 Slack app">
+    CLI 会显示适用于你的 workspace 的选项。出现的选项取决于 LangSmith 是否可以在该 workspace 中管理 app：
+
+    - **Create a new Slack app in &lt;workspace name&gt;**（已授权的 workspace）：LangSmith 会创建并管理该 app。如果出现提示，请在 Slack 中授权 LangSmith。
+    - **Create a new Slack app**（无法管理 app 时，包括没有已授权 workspace 的自托管部署）：打开生成的链接，从准备好的 manifest 创建 app。将其安装到你的 workspace，然后输入其 bot token 和 signing secret。
+    - **Use an existing Slack app**（始终可用）：按照 CLI 的设置检查清单操作，然后输入该 app 的 bot token 和 signing secret。该清单包括 event 和 interactivity URL、bot events、scopes，以及任何必需的 app 功能。
+
+    对于你自己的 app，请从 OAuth & Permissions 复制 Bot User OAuth Token，并从 Basic Information 复制 Signing Secret。Bot token 以 `xoxb-` 开头。Managed Agents 会存储这些凭据，供后续部署使用。
+
+    <Warning>
+    Slack 会将 app 的 events 发送到一个 URL。为此 agent 复用现有 app 后，event 将不再投递到该 app 先前的事件接收器。
+    </Warning>
+  </Step>
+  <Step title="完成 Slack 授权或批准">
+    如果出现提示，请打开 HTTPS 授权链接，选择 Slack workspace，并批准所请求的访问。完成任何必需的 workspace 管理员批准或 app 安装。
+
+    CLI 会等待这些操作并自动继续。你无需按 Enter。它最多等待一小时；如果你停止它或它超时，请完成操作并重新运行 `mda deploy`。
+  </Step>
+  <Step title="在 Slack 中使用 agent">
+    首次部署后，你的 agent 会在 Slack 中向你发送一条私信。回复该消息即可启动 agent run。最终响应会出现在 Slack 会话中。
+  </Step>
+</Steps>
+
+<Note>
+Slack 中的人工介入请求只支持 `approve` 和 `reject` 两种 [decision types](/langsmith/javascript/managed-agents-tools#human-in-the-loop)。
+</Note>
+
+已授权的 workspace 会跳过 Slack 授权步骤，但首次交互式部署仍会询问要使用哪个 Slack app。
+
+对于 LangSmith 管理的 app，在 channel 声明中更改其 name、description、icon 或 background color 后，请重新部署。对于你自己的 app，请在 Slack 中更新其设置。
+
+### 无需交互提示进行部署
+
+对于使用你自己的 Slack app 的新 channel，请在部署 shell 或项目 `.env` 中同时设置 `MDA_SLACK_BOT_TOKEN` 和 `MDA_SLACK_SIGNING_SECRET`。这些值会替代 app 选择和凭据提示。请使用已安装 app 的 bot token 和 signing secret，而不是 user token。
+
+这些是仅用于 CLI 的变量。CLI 会将凭据传给 LangSmith 存储，而不会将其包含在已部署 agent 的环境中。请将它们保存在 CI secret store 或未提交的 `.env` 文件中。
+
+如果没有这些变量，新的非交互式部署只有在 Slack 授权已完成时，才能使用 LangSmith 管理的 app。请以交互方式运行一次 `mda deploy` 完成授权，或提供你自己的 app 凭据。在没有 app 管理功能的自托管实例上，请提供你自己的 app。
+
+## 与 Slack 交换文件
+
+Slack channel 支持双向传输文件。上传的文件会落入 agent 的 sandbox 中的 `/workspace/attachments/`，agent 通过调用 `attach_file` 并传入 `/workspace` 下的路径把文件发回。声明一个 Slack channel 和一个 [sandbox](/langsmith/javascript/managed-agents-sandboxes) 就是全部设置。
+
+<Note>
+Slack 文件传输要求 `managed-deepagents>=0.8.0` 和一个 sandbox。没有 sandbox 时，传入的文件不会被保存，`attach_file` 也不会提供给模型。
+</Note>
+
+LangSmith Managed Agents 在 run 之前将传入消息上的文件暂存，同一 Slack thread 中较早共享的文件也会一并暂存。Agent 读取一条 attachment 状态消息来获知路径，然后用它的 sandbox tools 打开文件。该状态和文件内容会被标记为数据，而不是 instructions。
+
+文件附加永远不会自动发生，因此当某个文件应包含在回复中时，请在 agent 的 [instructions](/langsmith/javascript/managed-agents-instructions) 中说明：
+
+```markdown instructions.md
+When someone asks for a report, write the report to a file under `/workspace`,
+then call `attach_file` with that path so the file arrives in Slack.
+```
+
+文件的作用域限定在它们到达的 Slack thread 内，因为每个 thread 有自己的 sandbox。一条 DM 和一个 channel thread 永远不会共享附件。在同一个 thread 内，任何人都能访问其他人上传的文件，因为传输使用的是 bot 的 Slack 访问权限，而不是调用方的。
+
+### 了解传输限制
+
+- **文件大小**：每个方向 200 MiB。
+- **路径**：`attach_file` 只接受 `/workspace` 下的路径。
+- **Thread 历史**：扫描覆盖 thread 中最近的消息。当扫描不完整时，attachment 状态会报告较早的文件可能缺失。
+- **跳过的文件**：存储在 Slack 之外的文件，以及已从 Slack 删除的文件。
+- **Slack scopes**：因缺少 `files:read`、`files:write` 或历史 scope 而被阻塞的传输，会提示你需要重新连接 Slack。
+
+## 另请参阅
+
+- [Channels overview](/langsmith/javascript/managed-agents-channels)：了解 channels 如何将消息服务连接到 agent。
+- [Design agent template](/langsmith/javascript/managed-agents-design-agent)：部署一个完整的 Slack design agent 项目。
+- [Persistent Agent template](https://github.com/langchain-samples/Persistent-Agent)：部署一个完整的 Slack persistent agent 项目。
+- [Decision models](/langsmith/llm-gateway-decision-models)：配置为 reaction emoji 打分的模型。
+- [设置 LLM Gateway](/langsmith/llm-gateway-admin-setup)：添加 reactions 所需的 provider key。
+- [Agent-owned interrupts](/langsmith/javascript/managed-agents-agent-owned-interrupts)：从 tool 发送 Slack 表单并在提交时恢复 run。
+- [Sandboxes](/langsmith/javascript/managed-agents-sandboxes)：为 agent 提供文件传输读写的文件系统。
+- [Deploy an agent](/langsmith/javascript/managed-agents-deploy)：配置并部署 managed agent。
+- [CLI reference](/langsmith/javascript/managed-agents-cli)：查看 LangSmith Managed Agents 的命令和 flags。
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/managed-agents-channels-slack.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>

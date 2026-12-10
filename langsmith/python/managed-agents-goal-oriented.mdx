@@ -1,0 +1,158 @@
+---
+title: 长期推进目标
+sidebarTitle: 目标
+description: 将多轮目标存储在 user memory 中，并通过共享的按用户 heartbeat 确保持续跟进。
+---
+
+import ManagedDeepAgentsPublicBetaNote from '/snippets/python/langsmith/managed-agents-public-beta-note.mdx';
+
+有些请求无法在一轮内完成：签署合同、等待 pull request 审核，或协调会议时间。与 Claude Code `/goal` 或 Muse Goals 类似，目标导向的 agent 会随时间跟踪结果，并且只在有变化或需要输入时给当事人发消息。
+
+你无需在 agent 定义中硬编码目标。相反，当有人要求一个需要持续跟进的结果时，agent 会在 [user memory](/langsmith/python/managed-agents-memory) 中创建并更新 markdown 文件，并由周期性的 [heartbeat](/langsmith/python/managed-agents-heartbeats) 推动进展。在所有活动目标之间共享一个按用户的 heartbeat，可以避免触达 [schedule 限制](/langsmith/python/managed-agents-schedules#schedule-limits)，并将目标状态保存在一个目录中。
+
+<ManagedDeepAgentsPublicBetaNote />
+
+## 工作原理
+
+| 组成部分 | 所在位置 | 用途 |
+| --- | --- | --- |
+| **目标文件** | `/memories/user/goals/<slug>.md` | 由 agent 在运行时动态创建和更新；存储每个目标的状态、期望结果、当前状态、下一步以及可选的 `next_check`。 |
+| **Goals skill** | `skills/goals/SKILL.md` | 定义目标 schema、heartbeat 检查流程、默认静默回复和审批规则。 |
+| **强制执行循环** | [Heartbeats](/langsmith/python/managed-agents-heartbeats) | 每个人一个共享的每小时 heartbeat，唤醒 agent 检查活动目标文件并推进它们。 |
+
+## 添加 goals skill 和 instructions
+
+将目标文件 schema 和检查循环放在 [skill](/langsmith/python/managed-agents-skills) 中，使这些规则仅在处理目标或 heartbeat 期间加载：
+
+```markdown skills/goals/SKILL.md expandable
+---
+name: goals
+description: "Track multi-turn outcomes in /memories/user/goals/ and advance them during hourly heartbeats."
+---
+
+# Goals
+
+A goal has a concrete finish line, such as getting a meeting booked, getting a
+review approved, or waiting for a release. For recurring work without an end
+state (such as a weekly summary), use a dedicated schedule or playbook instead.
+
+## Records
+
+When a person asks for an outcome that needs follow-through, create one file per
+goal at `/memories/user/goals/<slug>.md` with frontmatter fields `status`
+(`active`, `paused`, `completed`, `abandoned`), `created`, `updated`, and
+optional `next_check` (ISO 8601 timestamp with UTC offset). Include sections for
+`Desired outcome`, `Context`, `Current state`, `Next step`, and
+`Last heartbeat`. Keep a short pointer to this directory in
+`/memories/user/AGENTS.md` rather than duplicating the list.
+
+## Each heartbeat
+
+1. List `/memories/user/goals/`. If empty or missing, reply `[quiet]`.
+2. Read `active` goals whose `next_check` is absent or in the past. Skip
+   `paused`, `completed`, and `abandoned` goals.
+3. Verify current state with your tools. Do not assume progress.
+4. Advance work only within existing authorization. Ask before sending
+   messages, booking, or taking irreversible actions, even if the goal file
+   mentions them.
+5. Update `Current state`, `Next step`, `Last heartbeat`, and `updated`. Mark
+   verified outcomes `completed` and revise `next_check` when waiting.
+6. Send a short DM for meaningful progress, completion, or a blocker. Do not
+   repeat a question already waiting on the person. Otherwise reply `[quiet]`.
+```
+
+保持 `instructions.md` 简短直接：
+
+```markdown instructions.md
+# Goal agent
+
+Finish every request in the current turn when possible. For an outcome that
+needs follow-through, follow the `goals` skill and record it in
+`/memories/user/goals/<slug>.md`. In a shared channel, personal memory is
+unavailable: ask the person to continue in a DM to track a goal.
+
+A recurring heartbeat checks active goals automatically. Never create a polling
+schedule per goal. Pause or complete a goal in its file instead of cancelling
+the heartbeat. On a heartbeat with nothing to report, reply exactly `[quiet]`.
+```
+
+## 通过 heartbeat 强制执行目标
+
+使用 [Heartbeats](/langsmith/python/managed-agents-heartbeats) 模式（`channels/slack`、`memory` 和 `middleware/heartbeat`），为每个人按周期唤醒 agent。将聚焦目标的 prompt 传入 heartbeat middleware，并用你的 tools 装配 agent factory：
+
+<Note>
+此示例需要 `managed-deepagents` 0.11 或更高版本以及匹配的 `mda` CLI。
+</Note>
+
+```python agent.py expandable
+from managed_deepagents import (
+    ManagedServerRuntime,
+    MemoryLayer,
+    SlackChannelAddress,
+    define_deep_agent,
+    define_memory,
+)
+
+from middleware.heartbeat import HeartbeatMiddleware
+
+GOALS_HEARTBEAT_PROMPT = (
+    "Hourly heartbeat: follow the goals skill. Check active goals in "
+    "/memories/user/goals/, advance work within existing approvals, and update "
+    "each file. Report meaningful progress, completion, or a blocker. "
+    "Otherwise reply exactly [quiet]."
+)
+
+
+def is_slack_dm(runtime: ManagedServerRuntime) -> bool:
+    origin = runtime.thread.origin if runtime.thread else None
+    address = origin.channel.address if origin else None
+    return isinstance(address, SlackChannelAddress) and address.conversation_id.startswith("D")
+
+
+def agent(runtime: ManagedServerRuntime):
+    extra = (
+        {"memory": define_memory(user=MemoryLayer())}
+        if is_slack_dm(runtime)
+        else {}
+    )
+    return define_deep_agent(
+        name="goal-agent",
+        model="openai:gpt-6.1-sol",
+        tools=[{"type": "web_search"}],
+        middleware=[HeartbeatMiddleware(prompt=GOALS_HEARTBEAT_PROMPT)],
+        **extra,
+    )
+```
+
+
+
+
+关于完整的 `middleware/heartbeat`、`channels/slack` 和 `memory` 设置，以及每小时 tick 的用量注意事项，请参见 [Heartbeats](/langsmith/python/managed-agents-heartbeats)。
+
+## 试用
+
+[部署 agent](/langsmith/python/managed-agents-deploy)，并在 Slack 中向其发送私信，例如“LangChain 发布下一个版本时告诉我”。agent 会立即检查；如果版本尚未发布，就在 `/memories/user/goals/` 下保存一个目标文件，并配置你的每小时 heartbeat。在安静时段，heartbeat 会更新 `Last heartbeat` 且不发布任何内容。版本发布后，它会将目标标记为 `completed` 并发送私信。
+
+## 扩展该模式
+
+- 连接 [MCP servers](/langsmith/python/managed-agents-mcp-connectors)（例如 GitHub、Linear 或日历），让 heartbeat 检查实时状态并起草下一步。
+- 调整 [heartbeat](/langsmith/python/managed-agents-heartbeats) 的节奏，或将 heartbeat 的创建推迟到写入第一个目标文件之后，以减少空闲 run。
+- 将目标与 [Playbooks](/langsmith/python/managed-agents-playbooks) 配合，用于没有终点的周期性工作流。
+
+## 另请参阅
+
+- [Heartbeats](/langsmith/python/managed-agents-heartbeats)：配置幂等的按用户强制执行循环。
+- [Memory](/langsmith/python/managed-agents-memory)：配置 user memory 和每次 run 的访问权限。
+- [Skills](/langsmith/python/managed-agents-skills)：在 `instructions.md` 之外打包可重复流程。
+- [监视模式](/langsmith/python/managed-agents-watch-mode)：在共享 Slack threads 中安排一次性检查。
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/managed-agents-goal-oriented.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>

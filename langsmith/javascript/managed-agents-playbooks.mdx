@@ -1,0 +1,322 @@
+---
+title: 构建可采用的 playbooks
+sidebarTitle: Playbooks
+description: 将共享 skills 转化为可采用的周期性工作流，支持每用户偏好、状态和 schedules。
+---
+
+import ManagedDeepAgentsPublicBetaNote from '/snippets/javascript/langsmith/managed-agents-public-beta-note.mdx';
+
+团队通常希望由一个 agent 为所有人运行周期性任务，例如晨间简报、每周计划或发布 watchlist。硬编码一个 deployment schedule 会迫使每个人使用相同的执行节奏和筛选条件。让每个人从零开始写 prompt，则意味着工作流的改进永远无法惠及团队其他成员。
+
+Playbooks 将共享的工作流逻辑与个人配置分离。你只需将一个可重复的任务定义为共享 [skill](/langsmith/javascript/managed-agents-skills)。任何人都可以按需运行它，或按自己的 schedule 和时区采用它。当你更新该 skill 并重新部署后，每位采用者都会在下一次 run 中获得改进，而不会丢失其偏好或状态。
+
+<ManagedDeepAgentsPublicBetaNote />
+
+## 工作原理
+
+每个已采用的 playbook 将职责分为三部分：
+
+| 组成部分 | 所在位置 | 用途 |
+| --- | --- | --- |
+| **Playbook skill** | `skills/<name>/SKILL.md`（共享代码） | 定义任务的运行方式及其默认节奏。部署时更新。 |
+| **设置文件** | `/memories/user/playbooks/<slug>.md`（[user memory](/langsmith/javascript/managed-agents-memory)） | 存储某个人的覆盖项（`preferences`）以及 run 之间携带的数据（`state`）。 |
+| **个人 schedule** | 用户拥有的 [runtime schedule](/langsmith/javascript/managed-agents-schedules#create-schedules-at-runtime) | 存储该 playbook 为这个人运行的时间，并用 `metadata` 标记。 |
+
+下面的示例构建一个 **Watchlist** playbook：某个人让 agent 关注一个主题、repo 或发布 feed，agent 只报告自上次检查以来发生变化的内容，没有新内容时保持静默。
+
+## 编写 playbook 和生命周期 skills
+
+先定义具体的 playbook。任何 description 以 `Playbook:` 开头的 skill 都可以在收到请求时立即运行，或按 schedule 被采用：
+
+```markdown skills/watchlist/SKILL.md
+---
+name: watchlist
+description: "Playbook: watch a topic, repo, or release feed and report only what changed or needs the person."
+---
+
+# Watchlist
+
+Follow the `playbooks` skill to adopt, change, or stop this on a schedule.
+Each watch uses its own slug (`watchlist-<slug>`) and settings file.
+
+- **Default schedule**: `0 9,15 * * 1-5` (twice per weekday).
+- **Preferences**: `question` (what to watch), `sources` (URLs or searches),
+  and `needs_them` (what is worth reporting).
+- **State**: `last_pass` (ISO timestamp of the last completed check).
+
+## Each run
+
+1. Check `sources` for updates since `last_pass`.
+2. Report only items matching `needs_them`, each with a source link.
+3. Update `last_pass` after checking all sources. Do not advance past an
+   unreadable source without noting the gap.
+4. Send a short DM with what changed, or reply exactly `[quiet]` if nothing is new.
+```
+
+再添加一个 skill，定义 agent 如何采用、编辑、停止和运行任意 playbook：
+
+```markdown skills/playbooks/SKILL.md expandable
+---
+name: playbooks
+description: "How playbooks (skills whose description starts with \"Playbook:\") are adopted on a schedule, changed, stopped, and run with personal settings."
+---
+
+# Playbooks
+
+Only adopt, change, or stop playbooks in a DM where `/memories/user/` is
+mounted. Running a playbook once on request needs no settings file or schedule.
+
+## Settings file
+
+Store one file per adoption at `/memories/user/playbooks/<slug>.md` with YAML
+frontmatter holding `playbook`, `preferences`, and `state`. Keep only personal
+overrides and working state here; never copy the skill's steps or defaults.
+The schedule is the single record of timing: inspect it with `list_schedules`
+rather than copying schedule IDs or crons into memory.
+
+## Lifecycle
+
+- **Adopt** (after explicit confirmation): Write `/memories/user/playbooks/<slug>.md`,
+  call `schedule_playbook` with the skill's default cron (or the person's
+  choice), their IANA timezone, and the task `"Run the <playbook> playbook with
+  /memories/user/playbooks/<slug>.md."` Record adoption under `## Playbooks` in
+  `/memories/user/AGENTS.md`.
+- **Change**: Edit `preferences` in the settings file. To change timing, cancel
+  the schedule and create a new one.
+- **Stop**: Cancel the schedule and mark it stopped in `AGENTS.md`. Keep the
+  settings file so the person can resume later.
+- **Run**: Read the playbook's skill and the settings file, apply `preferences`,
+  perform the work, and update `state`.
+```
+
+在 `instructions.md` 中让 agent 同时引用这两个 skills：
+
+```markdown instructions.md
+# Playbook agent
+
+Skills whose description starts with `Playbook:` are repeatable workflows.
+Run one immediately when asked. When someone wants a playbook on a schedule,
+or wants to change or stop one, follow the `playbooks` skill in their DM.
+On a scheduled run with nothing new to report, reply exactly `[quiet]`.
+```
+
+## 添加 schedule tools
+
+添加 [custom tools](/langsmith/javascript/managed-agents-tools)，用于创建、列出和取消带 playbook slug 标记的用户拥有的 schedules。传入 `key` 可让每次 playbook 采用具有幂等性，`metadata` 让 `list_schedules` 为每个 playbook schedule 打上标签，而隐私检查会阻止从共享 channels 发起的个人 schedule 调用：
+
+<Note>
+带 key 的 schedules 和 `SlackChannelAddress` 需要 `managed-deepagents` 0.11 或更高版本，以及匹配的 `mda` CLI。
+</Note>
+
+安装 tools 和 model 包：
+
+```bash
+npm install langchain zod @langchain/openai
+```
+
+
+
+
+```ts tools/playbooks.ts expandable
+import { tool } from "langchain";
+import {
+  ScheduleExistsError,
+  ScheduleNotFoundError,
+  type ManagedDeepAgentRuntime,
+} from "managed-deepagents";
+import { z } from "zod";
+
+const USER = { type: "user" } as const;
+const SLUG = /^[a-z0-9][a-z0-9-]*$/;
+
+type ScheduleRuntime = Pick<ManagedDeepAgentRuntime, "thread" | "schedules">;
+
+function isPrivate(runtime: ScheduleRuntime): boolean {
+  const origin = runtime.thread?.origin;
+  if (!origin) return true;
+  const address = origin.channel.address;
+  return (
+    address?.provider === "slack" && address.conversationId.startsWith("D")
+  );
+}
+
+export const schedulePlaybook = tool(
+  async ({ playbook, task, cron, tz }, runtime) => {
+    const managed = runtime as typeof runtime & ScheduleRuntime;
+    if (!isPrivate(managed)) {
+      return "Adopt playbooks in a private conversation or direct message.";
+    }
+    if (!SLUG.test(playbook)) {
+      return "Use a lowercase playbook slug such as watchlist-releases.";
+    }
+    try {
+      const item = await managed.schedules!.create({
+        owner: USER,
+        cron,
+        timezone: tz,
+        newThread: true,
+        prompt: task,
+        key: `playbook:${playbook}`,
+        metadata: { kind: "playbook", playbook },
+      });
+      return `Scheduled playbook ${playbook} (${item.id}).`;
+    } catch (error) {
+      if (error instanceof ScheduleExistsError) {
+        return `Playbook ${playbook} is already scheduled. Cancel it first to change timing.`;
+      }
+      throw error;
+    }
+  },
+  {
+    name: "schedule_playbook",
+    description:
+      "Schedule an adopted playbook for the current person on a 5-field cron.",
+    schema: z.object({
+      playbook: z.string(),
+      task: z.string(),
+      cron: z.string(),
+      tz: z.string().default("UTC"),
+    }),
+  },
+);
+
+export const listSchedules = tool(
+  async (_input, runtime) => {
+    const managed = runtime as typeof runtime & ScheduleRuntime;
+    if (!isPrivate(managed)) {
+      return "Personal schedules are private; ask in a private conversation or direct message.";
+    }
+    const page = await managed.schedules!.list({ owner: USER, limit: 100 });
+    const lines = page.items.map((item) => {
+      const metadata = item.metadata ?? {};
+      const tag =
+        metadata.kind === "playbook" ? ` [playbook ${metadata.playbook}]` : "";
+      const when = item.cron ?? item.at;
+      return `${item.id} ${when}${tag}: ${item.prompt ?? ""}`;
+    });
+    return lines.join("\n") || "No schedules.";
+  },
+  {
+    name: "list_schedules",
+    description: "List the current person's schedules.",
+    schema: z.object({}),
+  },
+);
+
+export const cancelSchedule = tool(
+  async ({ scheduleId }, runtime) => {
+    const managed = runtime as typeof runtime & ScheduleRuntime;
+    try {
+      await managed.schedules!.delete(scheduleId, { owner: USER });
+    } catch (error) {
+      if (error instanceof ScheduleNotFoundError) {
+        return `No schedule ${scheduleId} of yours.`;
+      }
+      throw error;
+    }
+    return `Cancelled ${scheduleId}.`;
+  },
+  {
+    name: "cancel_schedule",
+    description: "Cancel one of the current person's schedules.",
+    schema: z.object({ scheduleId: z.string() }),
+  },
+);
+```
+
+
+## 配置 Slack、user memory 和 agent factory
+
+启用一个关闭 working status 的 [Slack channel](/langsmith/javascript/managed-agents-channels-slack#add-a-slack-channel)（这样 `[quiet]` run 会保持静默），并在项目根目录声明 user memory：
+
+
+
+```ts channels/slack.ts
+import { channels } from "managed-deepagents";
+
+export const channel = channels.slack({
+  name: "Playbook Agent",
+  status: false,
+});
+```
+
+```ts memory.ts
+import { defineMemory, memoryLayer } from "managed-deepagents";
+
+export const memory = defineMemory({ user: memoryLayer() });
+```
+
+
+Scheduled run 不携带实时 channel 事件，因此默认的 memory 访问会在这些 run 上拒绝 user memory。请使用 [agent factory](/langsmith/javascript/managed-agents-agent-definition#select-configuration-per-run)，在私密对话及其 scheduled run 上挂载 user memory（没有 channel origin 的直接对话，或通过 [channel address](/langsmith/javascript/managed-agents-runtime#channel) 进行的一对一 Slack DM）：
+
+
+
+```ts agent.ts expandable
+import {
+  defineDeepAgent,
+  defineMemory,
+  memoryLayer,
+  type DefineDeepAgentConfig,
+  type ManagedServerRuntime,
+} from "managed-deepagents";
+
+import {
+  cancelSchedule,
+  listSchedules,
+  schedulePlaybook,
+} from "./tools/playbooks";
+
+function isPrivate(runtime: ManagedServerRuntime): boolean {
+  if (!runtime.thread) return false;
+  const origin = runtime.thread.origin;
+  if (!origin) return true;
+  const address = origin.channel.address;
+  return (
+    address?.provider === "slack" && address.conversationId.startsWith("D")
+  );
+}
+
+export function agent(runtime: ManagedServerRuntime) {
+  return defineDeepAgent({
+    name: "playbook-agent",
+    model: "openai:gpt-6.1-sol",
+    tools: [
+      { type: "web_search_preview" },
+      schedulePlaybook,
+      listSchedules,
+      cancelSchedule,
+    ] as DefineDeepAgentConfig["tools"],
+    memory: isPrivate(runtime)
+      ? defineMemory({ user: memoryLayer() })
+      : undefined,
+  });
+}
+```
+
+
+## 试用
+
+[部署 agent](/langsmith/javascript/managed-agents-deploy)，并在 Slack 私信中向它发送消息：“按太平洋时间，每个工作日两次关注 LangChain 发布中的破坏性变更。”确认 agent 创建了 `/memories/user/playbooks/watchlist-langchain-releases.md`，并调度了一个带 `[playbook watchlist-langchain-releases]` 标记的用户拥有的 cron。编辑 `skills/watchlist/SKILL.md`，重新部署，并验证下一次 run 使用更新后的流程，同时保留已保存的 preferences 和 `last_pass` 状态。
+
+## 扩展该模式
+
+- 添加更多共享 playbooks（例如 `skills/morning-brief/SKILL.md` 或 `skills/weekly-planner/SKILL.md`），其 descriptions 以 `Playbook:` 开头。
+- 连接 [MCP servers](/langsmith/javascript/managed-agents-mcp-connectors)（例如 Calendar、Gmail、GitHub 或 Linear），让 playbooks 检查内部 tools。
+- 在一个多用户 assistant 中组合 playbooks、[Goals](/langsmith/javascript/managed-agents-goal-oriented) 和 [Dreaming](/langsmith/javascript/managed-agents-dreaming)：goals 共享一个每小时 heartbeat，而已采用的 playbooks 保留各自的 schedules。
+
+## 另请参阅
+
+- [Skills](/langsmith/javascript/managed-agents-skills)：编写按需加载的共享流程。
+- [Memory](/langsmith/javascript/managed-agents-memory)：配置每用户的 durable memory。
+- [Schedules](/langsmith/javascript/managed-agents-schedules)：创建带 key 的用户拥有的 runtime schedules。
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/managed-agents-playbooks.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>

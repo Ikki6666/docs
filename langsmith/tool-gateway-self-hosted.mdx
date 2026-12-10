@@ -127,9 +127,11 @@ Tavily 和 Exa 等使用 API 密钥的内置工具无需部署配置。每个工
 
    Tool Gateway 还会请求 `openid`、`profile`、`email` 和 `offline_access`。
 5. 如果你的租户要求，请选择 **Grant admin consent**。
-6. 打开 **Certificates & secrets** 并创建客户端密钥。复制密钥的 **Value**（而不是 **Secret ID**），以及 **Application (client) ID**。
+6. 打开 **Certificates & secrets** 并配置客户端凭证：
+   - **Client secret**：创建客户端密钥，并复制密钥的 **Value**（而不是 **Secret ID**）以及 **Application (client) ID**。
+   - **Certificate**：在 **Certificates** 下上传你的公共 X.509 证书，并复制 **Application (client) ID**。将客户端密钥留空。请参见[使用证书对 Microsoft 进行身份验证](#authenticate-microsoft-with-a-certificate)。
 
-如果登录失败并显示 `AADSTS50194`，请为单租户应用配置租户专属端点，或将 **Supported account types** 改为多租户选项。对于 `AADSTS700016`，还要检查两个端点中的租户 ID 是否都与注册应用所在租户一致。
+如果登录失败并显示 `AADSTS50194`，请为单租户应用配置租户专属端点，或将 **Supported account types** 改为多租户选项。对于 `AADSTS700016`，请检查两个端点中的租户 ID 是否都与注册应用所在租户一致。`AADSTS700027` 表示 Entra 无法验证 client assertion 签名。请检查 `MICROSOFT_OAUTH_CLIENT_CERTIFICATE` 的 SHA-256 指纹是否与你所配置 client ID 的应用上注册的证书匹配，以及该证书是否已过期。
 
 </Tab>
 
@@ -193,7 +195,7 @@ GitHub 使用 GitHub App，而不是 OAuth 应用。
 
 ### 将凭证添加到 Helm values
 
-`platform-backend` 从以下环境变量读取每个应用的凭证。请为每个启用的提供商设置这两个变量。如果任一值为空，该提供商将保持不可用，**Connect** 会显示其未配置。
+`platform-backend` 从以下环境变量读取每个应用的凭证。请为每个启用的提供商设置这两个变量。对于 Microsoft，你可以改为配置[证书身份验证](#authenticate-microsoft-with-a-certificate)，而无需设置 `MICROSOFT_OAUTH_CLIENT_SECRET`。如果某个必需变量为空，该提供商将保持不可用，**Connect** 会显示其未配置。
 
 | 提供商 | Client ID 变量 | Client secret 变量 |
 | --- | --- | --- |
@@ -248,13 +250,87 @@ GitHub 还需要 `FLEET_GITHUB_APP_STATE_JWT_SECRET`。如果没有它，`platfo
 
    不要通过 `extraEnv` 添加 `MANAGED_TOOLS_EMBEDDED`、`LANGSMITH_SIGNING_JWKS`、`API_KEY_SALT` 或 `AGENT_BUILDER_ENCRYPTION_KEY`。该 chart 已经设置这些变量，名称重复会导致 Helm 渲染失败。
 
-3. 应用该 chart。如果之后只更改 Secret，请重启 `platform-backend`。如果你的 Helm release 名称不同，请将 `langsmith` 替换为该名称：
+3. 应用该 chart。如果之后只更改 Secret，请重启 `platform-backend` 并等待 rollout 完成。以下命令使用默认的 `langsmith-platform-backend` Deployment 名称。要查找你的 Deployment 名称，请运行 `kubectl get deployments -n "<your-langsmith-namespace>"`：
 
    ```bash
-   kubectl rollout restart deploy/langsmith-platform-backend
+   kubectl rollout restart deployment/langsmith-platform-backend -n "<your-langsmith-namespace>"
+   kubectl rollout status deployment/langsmith-platform-backend -n "<your-langsmith-namespace>"
    ```
 
 4. 在 LangSmith UI 中，前往 **Tools**，选择一个内置工具，点击 **Connect**，然后完成同意屏幕。
+
+### 使用证书对 Microsoft 进行身份验证 {#authenticate-microsoft-with-a-certificate}
+
+要在不使用静态客户端密钥的情况下为内置工具验证 Microsoft 应用，请配置 RFC 7523 `private_key_jwt` 身份验证。这些变量只配置该应用。它们不适用于 [Fleet OAuth providers](/langsmith/enable-self-hosted-fleet)、[使用 SSO 登录 LangSmith](/langsmith/self-host-sso)，也不适用于通过 [Manual OAuth](/langsmith/tool-gateway-servers#choose-what-credentials-the-server-needs) 使用你自己的 OAuth 应用的 MCP 服务器。
+
+`platform-backend` 使用你的 RSA 私钥签发有效期为 5 分钟的 `client_assertion` JWT，并在 JWT header 中包含证书的 SHA-256 指纹（`x5t#S256`）。
+
+<Note>
+内置 Microsoft 提供商的证书身份验证需要 LangSmith v0.18.2026120900 或更高版本（Helm chart 版本 0.18.23 或更高版本）。更早的版本会忽略这些变量。
+</Note>
+
+在 `platformBackend.deployment.extraEnv` 中，将这些变量与 `MICROSOFT_OAUTH_CLIENT_ID` 一起设置，并移除 `MICROSOFT_OAUTH_CLIENT_SECRET`：
+
+| 变量 | 必需 | 说明 |
+| --- | --- | --- |
+| `MICROSOFT_OAUTH_CLIENT_PRIVATE_KEY` | 是 | PEM 格式（PKCS#1 或 PKCS#8）的未加密 RSA 私钥，至少 2048 位。 |
+| `MICROSOFT_OAUTH_CLIENT_CERTIFICATE` | 是 | 匹配的 X.509 叶子证书，PEM 格式，且处于有效期内（`NotBefore` 到 `NotAfter`）。 |
+| `MICROSOFT_OAUTH_CLIENT_ASSERTION_SIGNING_ALG` | 否 | JWT 签名算法：`PS256`（默认）或 `RS256`。 |
+
+校验和优先级规则：
+
+- **两个证书变量都未设置**：如果 `MICROSOFT_OAUTH_CLIENT_PRIVATE_KEY` 和 `MICROSOFT_OAUTH_CLIENT_CERTIFICATE` 都未设置或为空，`platform-backend` 会在设置了 `MICROSOFT_OAUTH_CLIENT_SECRET` 时使用它。
+- **失败即禁用（fail-closed）校验**：只要设置了任一证书变量，`platform-backend` 就会在启动时校验私钥和证书。如果其中一个缺失、格式错误、已加密、不是 RSA、小于 2048 位、不匹配或超出有效期，或者 `MICROSOFT_OAUTH_CLIENT_ASSERTION_SIGNING_ALG` 被设置为 `PS256` 或 `RS256` 以外的值，启动日志会记录错误并禁用 Microsoft，而不会回退到 `MICROSOFT_OAUTH_CLIENT_SECRET`。
+- **签名算法为空**：在证书模式下，未设置或留空的 `MICROSOFT_OAUTH_CLIENT_ASSERTION_SIGNING_ALG` 会默认使用 `PS256`。
+- **两种凭证都已设置**：如果证书凭证和 `MICROSOFT_OAUTH_CLIENT_SECRET` 都已设置，`platform-backend` 会使用 `private_key_jwt`，忽略客户端密钥，并记录一条警告。
+- **仅设置签名算法**：如果仅设置 `MICROSOFT_OAUTH_CLIENT_ASSERTION_SIGNING_ALG` 并同时设置 `MICROSOFT_OAUTH_CLIENT_SECRET`，`platform-backend` 会记录一条警告，并继续使用客户端密钥身份验证。
+
+要配置证书身份验证：
+
+1. 使用 `--from-file` 创建 Kubernetes Secret，以保留 PEM 中的换行：
+
+   ```bash
+   kubectl create secret generic tool-gateway-microsoft-oauth \
+     -n "<your-langsmith-namespace>" \
+     --from-literal=client-id="<your-microsoft-client-id>" \
+     --from-file=client-private-key=./ms-oauth-key.pem \
+     --from-file=client-certificate=./ms-oauth-cert.pem
+   ```
+
+2. 将这些条目添加到 `platformBackend.deployment.extraEnv`。如果你已配置引用 `tool-gateway-oauth-apps` 的 Microsoft 条目，请用这些条目替换它们，以免 `MICROSOFT_OAUTH_CLIENT_ID` 被定义两次：
+
+   ```yaml
+   platformBackend:
+     deployment:
+       extraEnv:
+         - name: MICROSOFT_OAUTH_CLIENT_ID
+           valueFrom:
+             secretKeyRef:
+               name: tool-gateway-microsoft-oauth
+               key: client-id
+         - name: MICROSOFT_OAUTH_CLIENT_PRIVATE_KEY
+           valueFrom:
+             secretKeyRef:
+               name: tool-gateway-microsoft-oauth
+               key: client-private-key
+         - name: MICROSOFT_OAUTH_CLIENT_CERTIFICATE
+           valueFrom:
+             secretKeyRef:
+               name: tool-gateway-microsoft-oauth
+               key: client-certificate
+         # Optional: defaults to PS256. Allowed values: PS256, RS256.
+         - name: MICROSOFT_OAUTH_CLIENT_ASSERTION_SIGNING_ALG
+           value: "PS256"
+   ```
+
+3. 应用该 chart。如果只更改了 Secret，请[重启 `platform-backend`](#add-the-credentials-to-your-helm-values)并等待 rollout 完成。
+
+要轮换证书：
+
+1. 在 Microsoft Entra 的 **Certificates & secrets** > **Certificates** 下上传新的公共证书，同时保持旧证书处于活动状态。
+2. 使用新的私钥和证书更新已有的 Kubernetes Secret，例如通过 `--dry-run=client -o yaml | kubectl apply -f -` 重新运行 `kubectl create secret` 命令。
+3. 重启 `platform-backend`，并等待 `kubectl rollout status` 报告 rollout 完成，具体操作参见[将凭证添加到 Helm values](#add-the-credentials-to-your-helm-values)。
+4. 从内置工具连接一个 Microsoft 账户。令牌交换会使用新密钥签名，因此成功连接即可确认 Entra 接受新证书。然后在 Entra 中删除旧证书。
 
 ### 覆盖 OAuth 端点
 
@@ -264,7 +340,7 @@ GitHub 还需要 `FLEET_GITHUB_APP_STATE_JWT_SECRET`。如果没有它，`platfo
 自定义 OAuth 端点需要 LangSmith v0.18.2026120100 或更高版本（Helm chart 版本 0.18.8 或更高版本）。更早的版本会忽略这些变量。
 </Note>
 
-在 `platformBackend.deployment.extraEnv` 中设置可选变量。保留上一节中配置的 client ID 和 client secret 条目。
+在 `platformBackend.deployment.extraEnv` 中设置可选变量。保留前几节中配置的 client ID 和凭证条目。
 
 | 提供商 | 授权 URL 变量 | 令牌 URL 变量 |
 | --- | --- | --- |
@@ -307,7 +383,7 @@ platformBackend:
 
 - **Tools 页面中未列出任何内置工具**：检查 `fleetToolServer.enabled` 是否为 `true`，`langsmith-fleet-tool-server` pod 是否处于 `Running` 状态，以及 chart 版本是否为 0.18.0-rc.87 或更高版本。
 - **为内部 URL 添加 MCP 服务器失败**：使用不是 `*.svc.cluster.local` 主机名的 HTTPS URL，并在 `platform-backend` 上设置 `SSRF_ALLOW_PRIVATE_IPS_MCP_SERVERS`。请参见[启用 Tool Gateway](#enable-the-gateway)。
-- **Connect 中显示提供商未配置**：为该提供商设置这两个变量。检查 Secret 的键和 namespace，然后重启 `platform-backend`。
+- **Connect 中显示提供商未配置**：为该提供商设置所有必需变量。对于 Microsoft 证书身份验证，请检查 `platform-backend` 启动日志中是否有 PEM、密钥大小、有效期或证书不匹配错误。验证 Secret 的键和 namespace，然后重启 `platform-backend`。
 - **提供商报告重定向不匹配**：应用中的重定向 URL 必须与你的[回调 URL](#find-your-callback-url)完全一致，包括协议、主机、基础路径和路径。
 - **升级后 `platform-backend` 无法启动**：检查 Secret 是否存在，并包含 `extraEnv` 引用的每个键。
 

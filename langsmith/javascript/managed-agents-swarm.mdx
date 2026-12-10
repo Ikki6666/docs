@@ -1,0 +1,143 @@
+---
+title: 使用 Swarm 协调工作
+sidebarTitle: Swarm
+description: 使用内置的 general-purpose async subagent、专用 workers 和对话 fork 并行分派工作。
+---
+
+import ManagedDeepAgentsPublicBetaNote from '/snippets/javascript/langsmith/managed-agents-public-beta-note.mdx';
+
+在单个 thread 中执行多部分调查、研究请求或复杂任务会很慢，而且会让原始细节和死胡同占满单个 context window。Swarm 会将独立的工作流委派给并行 [async subagents](/langsmith/javascript/managed-agents-subagents#async-subagents)，让每个 worker 在自己的 context window 中运行，同时主 agent 继续与用户交谈。
+
+每个已部署的 agent 都包含一个内置的 `general-purpose` async subagent，它继承主 agent 的 model、tools 和 skills。你可以在无需任何 subagent 设置的情况下并行分派动态工作，然后在需要专用角色、全新视角的审查者或对话的 fork 副本时，添加自定义 async subagents。
+
+<ManagedDeepAgentsPublicBetaNote />
+
+## 从内置的 general-purpose subagent 开始
+
+由 `mda dev` 或 deployment 提供服务的每个 agent 都会自动包含一个 async [`general-purpose`](/oss/javascript/deepagents/subagents#the-general-purpose-subagent) subagent。运行并行 swarm 不需要声明 `subagents`：
+
+
+
+<Note>
+本 TypeScript 示例需要 `managed-deepagents` 0.10.0 或更高版本，以及匹配的 `mda` CLI。
+</Note>
+
+```ts agent.ts
+import { defineDeepAgent } from "managed-deepagents";
+
+export const agent = defineDeepAgent({
+  name: "swarm-agent",
+  model: "openai:gpt-6.1-sol",
+});
+```
+
+
+`general-purpose` 会继承主 agent 的 model、tools、MCP servers 和 skills。它适合任何自包含任务，只要任务的数量或形态取决于请求：每个受影响的服务、假设、repository 或未解决问题各一个 worker。
+
+在 `instructions.md` 中指示主 agent：只要请求可以拆分为独立工作流，就主动委派给 `general-purpose`：
+
+```markdown instructions.md
+# Parallel delegation
+
+Whenever a request splits into independent workstreams (such as multiple
+questions, repositories, services, or research angles), launch parallel
+`general-purpose` tasks in the same turn with `start_async_task` so you can
+keep talking while they run. Use `task` instead when you need every result
+before replying.
+
+Each `general-purpose` task starts in a clean context window and does not see
+this conversation. Include the scope, relevant facts, constraints, and expected
+output in every description. When tasks report back, synthesize their findings
+into one clear answer.
+```
+
+每项任务都在自己的 thread 中运行，共享主 agent 的 sandbox，并在完成时自动通知主 agent。
+
+## 添加专用和 fork 的 async subagents
+
+当需要可复用的 prompts、全新视角的检查或完整对话历史时，在 `general-purpose` 之外添加自定义 async subagents。一种常见拆分方式是主规划者、并行 workers 和一个独立评审者（参见 Cursor 的 [Scaling long-running autonomous coding](https://cursor.com/blog/scaling-agents)）：
+
+| 角色 | Subagent | 模式 | 职责 |
+| --- | --- | --- | --- |
+| **规划者（主 agent）** | 主 agent | 主 thread | 负责范围，将工作分解为互不重叠的任务，并汇总结果 |
+| **Workers** | 内置 `general-purpose` 或 `worker` | 隔离 | 并行执行有界任务，不与其他 workers 协调 |
+| **评审者** | `judge` | 隔离 | 以全新视角评估已完成的输出，并决定是否需要再进行一轮 |
+| **Fork** | `clone` | `mode: "fork"` | 运行依赖迄今完整对话历史的后台工作 |
+
+
+
+```ts agent.ts expandable
+import { defineDeepAgent } from "managed-deepagents";
+
+export const agent = defineDeepAgent({
+  name: "swarm-agent",
+  model: "openai:gpt-6.1-sol",
+  subagents: [
+    {
+      name: "worker",
+      description: "Executes one bounded, self-contained task in depth.",
+      systemPrompt:
+        "Complete the assigned task thoroughly. Verify claims against primary sources and cite evidence.",
+      async: true,
+    },
+    {
+      name: "judge",
+      description:
+        "Evaluates a draft, root-cause report, or completed cycle with fresh eyes.",
+      systemPrompt:
+        "Check whether the work meets its goal. List gaps, unsupported claims, or whether another cycle is needed.",
+      async: true,
+    },
+    {
+      name: "clone",
+      description: "A copy of the lead that starts with this conversation.",
+      systemPrompt:
+        "Continue the requested work using the conversation context.",
+      async: true,
+      mode: "fork",
+    },
+  ],
+});
+```
+
+
+更新 `instructions.md`，让主 agent 规划互不重叠的任务，并在完成前运行一轮全新视角的评审：
+
+```markdown instructions.md
+# Planner and workers
+
+Break large or multi-part requests into non-overlapping tasks and launch
+parallel `worker` or `general-purpose` tasks in the same turn with
+`start_async_task`. Include all required context, scope, and expected output
+in each description.
+
+Use `clone` when background work depends heavily on what has already been said
+in this conversation. After workers finish, pass the combined output to `judge`
+with fresh eyes to verify completion or identify what needs another cycle.
+```
+
+## 试用
+
+使用 `mda dev` 运行 agent，或[部署它](/langsmith/javascript/managed-agents-deploy)。给它一个多部分请求，例如跨服务调查事件或比较多个 repositories。确认主 agent 在一轮中并行分派 async 任务，在任务运行期间持续响应，并在任务回报后汇总它们的发现。
+
+## 扩展该模式
+
+- 添加只读 [tools](/langsmith/javascript/managed-agents-tools) 或 [MCP servers](/langsmith/javascript/managed-agents-mcp-connectors)，让 workers 获取实时日志、commits 和 issues；按 subagent 限定 `mcp` 范围以限制凭据。
+- 添加一个 [Slack channel](/langsmith/javascript/managed-agents-channels-slack)，让团队成员可以在 thread 中启动调查，并在后台任务运行期间继续聊天。
+- 为高吞吐量的 `worker` 任务分配更快或更便宜的 `model`，同时在主 agent 和 `judge` 上保留更强的 model。
+
+## 另请参阅
+
+- [Subagents](/langsmith/javascript/managed-agents-subagents)：配置委派、`mode: "fork"` 和每个 subagent 的 MCP servers。
+- [Async subagents](/oss/javascript/deepagents/async-subagents)：管理后台任务的生命周期。
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/managed-agents-swarm.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>
