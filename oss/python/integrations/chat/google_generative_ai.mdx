@@ -312,6 +312,80 @@ ai_msg
     Gemini 2.5 及更早版本在 `.content` 中返回的是普通字符串。
 </Note>
 
+## 流式输出 {#streaming}
+
+`ChatGoogleGenerativeAI` 通过 `stream()` 和 `astream()` 以 [`AIMessageChunk`](https://reference.langchain.com/python/langchain-core/messages/ai/AIMessageChunk) 对象的形式流式返回响应。流式输出会在模型生成 token 时即时显示，同时保留响应元数据，以支持多轮状态。
+
+对于 Gemini 3 及更高版本的模型，每个流式 chunk 都会在 `.content` 中存储一个带索引的 content block 列表。[thought signature](#thought-signatures) 通常出现在某个 block 的最后一个 chunk 上，该 chunk 的 `text` 字符串可能为空。在 text block 上，它位于 `extras["signature"]`；在 thinking block 上，它是顶层的 `"signature"` 字段。
+
+- 使用 `chunk.text` 提取纯文本，无需解析 content blocks 或 thought signatures。
+- 使用 `chunk.content_blocks` 检查类型化 block，例如 `"reasoning"`、`"text"` 和 `"tool_call_chunk"`。
+- 使用 `+` 对 chunk 求和，以组装完整消息，同时保留 thought signatures 和 tool calls。
+
+```python
+from langchain.messages import HumanMessage
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+model = ChatGoogleGenerativeAI(model="gemini-4-hydrogen")
+messages = [HumanMessage("Summarize why thought signatures matter in one sentence.")]
+
+full = None
+for chunk in model.stream(messages):
+    if chunk.text:
+        print(chunk.text, end="", flush=True)
+    full = chunk if full is None else full + chunk
+
+# Pass the accumulated AIMessageChunk directly to the next turn
+messages.append(full)
+```
+
+使用 `+` 对 chunk 求和会按索引合并增量的 `text` 和 `thinking` block，并根据 `tool_call_chunks` 填充 `full.tool_calls`。它还会保留这些 content block 上的 thought signatures，以及 `additional_kwargs["__gemini_function_call_thought_signatures__"]` 中的签名。由于 `AIMessageChunk` 是 `AIMessage` 的子类，你可以直接将 `full` 追加到消息历史中，而无需构造新的 `AIMessage`。
+
+有关通用流式模式，请参阅 [Stream](/oss/python/langchain/models#stream) 和 [Streaming and chunks](/oss/python/langchain/messages#streaming-and-chunks)。
+
+### 使用 tool calls 进行流式输出
+
+`ChatGoogleGenerativeAI` 支持通过 `stream()` 和 `astream()` 对已绑定的 tools 进行流式输出。tool calls 会出现在 `chunk.tool_call_chunks` 中，其 thought signatures 会出现在 `chunk.additional_kwargs["__gemini_function_call_thought_signatures__"]` 中。
+
+在执行 tools 之前，使用 `+` 对 chunk 求和，以确保 `full.tool_calls` 和 tool call signatures 保持完整：
+
+```python
+from langchain.messages import HumanMessage
+from langchain.tools import tool
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+
+@tool(description="Get the current weather in a given location")
+def get_weather(location: str) -> str:
+    return "It is sunny."
+
+
+model_with_tools = ChatGoogleGenerativeAI(model="gemini-4-hydrogen").bind_tools(
+    [get_weather]
+)
+messages = [HumanMessage("What is the weather in Boston?")]
+
+full = None
+for chunk in model_with_tools.stream(messages):
+    full = chunk if full is None else full + chunk
+
+messages.append(full)
+for tool_call in full.tool_calls:
+    messages.append(get_weather.invoke(tool_call))
+
+for chunk in model_with_tools.stream(messages):
+    if chunk.text:
+        print(chunk.text, end="", flush=True)
+```
+
+### 在 LangGraph 和 agents 中流式输出
+
+在设置了 `stream_mode="messages"` 的 LangGraph graph 或 agent 中，请在节点内调用 `model.invoke()` 或 `model.ainvoke()`，而不是 `stream()` 或 `astream()`。
+
+LangChain 会自动将从 `invoke()` 和 `ainvoke()` 产生的 tokens 流式输出到 graph 的 `messages` 流中。你的节点仍会收到完整的 `AIMessage`，其中已解析的 `tool_calls` 和 thought signatures 保持完整，因此可以直接将其返回到 graph state。
+
+更多信息请参阅 [Streaming LLM tokens in LangGraph](/oss/python/langgraph/streaming#llm-tokens) 和 [Streaming tool calls in LangChain](/oss/python/langchain/streaming#streaming-tool-calls)。
+
 ## 多模态用法
 
 Gemini 模型支持多模态输入，包括文本、图片、音频、视频和 PDF，且某些模型还能生成多模态输出。
@@ -1627,13 +1701,17 @@ Reasoning tokens used: 672
 </Note>
 
 Signatures 会出现在 `AIMessage` 响应中：
-- **Text block**：位于内容块中的 `extras.signature`
-- **Tool call**：位于 `additional_kwargs["__gemini_function_call_thought_signatures__"]`
+
+- **Text blocks**：内容块中的 `extras["signature"]`
+- **Thinking blocks**：内容块顶层的 `signature`（`content_blocks` 将其暴露为 `"reasoning"` block 上的 `extras["signature"]`）
+- **Tool calls**：位于 `additional_kwargs["__gemini_function_call_thought_signatures__"]`
 
 对于多轮对话，请将完整的 `AIMessage` 回传给模型，以保留这些 signature。只要像上面[工具调用](#tool-calling)示例那样把 `AIMessage` 追加到 messages 列表中，这会自动生效。
 
+流式输出时，使用 `+` 对 chunk 求和，并将结果追加到消息列表中，或在 LangGraph 节点内调用 `invoke()`。详情和代码示例请参阅[流式输出](#streaming)。
+
 <Warning>
-    **不要手动重建消息。** 如果你创建了一个新的 `AIMessage`，而不是传回原始对象，这些 signature 会丢失，API 可能会拒绝请求。
+    **不要手动重建消息。** 从提取的文本创建新的 `AIMessage` 会丢失 thought signatures，API 可能会拒绝后续请求。直接进行流式输出时，请使用 `+` 累积 chunk，而不是构造新的 `AIMessage`。
 </Warning>
 
 ## 内置工具

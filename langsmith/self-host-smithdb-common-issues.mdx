@@ -4,35 +4,32 @@ sidebarTitle: 常见问题
 description: 如何找出自托管 LangSmith 生产环境中最常见的 SmithDB 问题的原因，以及需要更改什么。
 ---
 
-当告警触发或用户报告问题时，请使用本页。每个问题都列出了如何找出原因以及需要更改什么。关于何时应设置告警，请参见 [推荐的 SmithDB 告警](/langsmith/self-host-smithdb-alerts)。关于每个指标衡量什么，请参见 [SmithDB 指标参考](/langsmith/self-host-smithdb-metrics)。
+使用本页找出问题的原因以及需要更改什么。关于组件和术语，请参见 [SmithDB 架构](/langsmith/self-host-smithdb-architecture)。
 
 ## 从症状开始
 
-如果用户报告问题，请在下文中找到对应症状，然后转到它链接到的问题。
+如果用户报告问题，请在表中找到对应症状，然后转到它链接到的问题。
 
-- **SDK 发送 traces 后，traces 迟迟才出现**：[`langsmith_ingestion_e2e_latency_seconds`](/langsmith/self-host-smithdb-metrics#langsmith_ingestion_e2e_latency_seconds)。请参见 [LangSmith ingestion 落后](#langsmith-ingestion-falls-behind)。
-- **写入失败并不断重试**：[`langsmith_asynq_ingestion_queue_retry`](/langsmith/self-host-smithdb-metrics#langsmith_asynq_ingestion_queue_retry)。请参见 [写入 SmithDB 失败或缓慢](#writes-to-smithdb-fail-or-are-slow)。
-- **新 run 需要很长时间才能在 SmithDB 中持久化**：[`ingest_batch_latency`](/langsmith/self-host-smithdb-metrics#ingest_batch_latency)。请参见 [写入 SmithDB 失败或缓慢](#writes-to-smithdb-fail-or-are-slow)。
-- **SmithDB ingestion 积压持续增长且不消退**：[`ingest_pending_segment_entry_count`](/langsmith/self-host-smithdb-metrics#ingest_pending_segment_entry_count)。请参见 [写入 SmithDB 失败或缓慢](#writes-to-smithdb-fail-or-are-slow)。
-- **UI 或 API 的 trace 读取缓慢或失败**：[query pod 上的 `server_requests_duration`](/langsmith/self-host-smithdb-metrics#server_requests_duration-on-query-pods)。请参见 [compaction 落后导致查询变慢](#compaction-falls-behind-and-queries-get-slow)和[一类查询负载拖慢其他查询](#one-kind-of-query-load-slows-down-other-queries)。
-- **compaction 落后持续数小时，或某一类 job 反复失败**：[`compaction_queue_job_count`](/langsmith/self-host-smithdb-metrics#compaction_queue_job_count) 和 [`compaction_job_completion`](/langsmith/self-host-smithdb-metrics#compaction_job_completion)。请参见 [compaction 落后导致查询变慢](#compaction-falls-behind-and-queries-get-slow)。
-- **ingestion、查询和 compaction 同时变慢**：PostgreSQL CPU、连接数和存储空间。请参见 [metastore 容量耗尽](#the-metastore-runs-out-of-capacity)。
-- **SmithDB pod 重启、崩溃或无法启动**：请参见 [SmithDB pod 不健康](#smithdb-pods-are-not-healthy)。
+| 症状 | 问题 |
+|---|---|
+| SDK 发送 traces 后，traces 迟迟才出现。 | [LangSmith ingestion 落后](#langsmith-ingestion-falls-behind) |
+| UI 或 API 读取 traces 缓慢或失败。 | [compaction 落后导致查询变慢](#compaction-falls-behind-and-queries-get-slow)，或[一类查询负载拖慢其他查询](#one-kind-of-query-load-slows-down-other-queries) |
+| 项目页面和仪表板加载缓慢。 | [一类查询负载拖慢其他查询](#one-kind-of-query-load-slows-down-other-queries) |
+| Feedback 缺失或延迟出现。 | [一类查询负载拖慢其他查询](#one-kind-of-query-load-slows-down-other-queries) |
+| automation 规则或在线评估器运行时，查询变慢。 | [一类查询负载拖慢其他查询](#one-kind-of-query-load-slows-down-other-queries) |
+| 新 traces 延迟出现，同时页面加载缓慢。 | [metastore 容量耗尽](#the-metastore-runs-out-of-capacity) |
 
 ## LangSmith ingestion 落后
 
 LangSmith 会把每个新 run 保留在 Redis 中，直到某个 ingest queue worker 将其写入 SmithDB。如果 ingestion 跟不上，Redis 中的队列就会增长，用户会较晚看到自己的 run。LangSmith 会在 `config.settings.redisRunsExpirySeconds` 设定的时间（默认 6 小时）后删除 Redis 中的 run 数据。重试不会延长这一时间。如果队列过旧，或 Redis 已满，LangSmith 会丢失 run。
 
-**告警**：[1. run 丢失](/langsmith/self-host-smithdb-alerts#1-runs-are-lost)、[3. ingestion 积压变旧](/langsmith/self-host-smithdb-alerts#3-the-ingestion-backlog-gets-old)、[4. Redis 即将写满](/langsmith/self-host-smithdb-alerts#4-redis-is-almost-full)。
-
 ### 找出积压的原因
 
 | 你看到的现象 | 原因 |
 |---|---|
-| pending 队列和 [`langsmith_ingestion_api_to_worker_latency_seconds`](/langsmith/self-host-smithdb-metrics#langsmith_ingestion_api_to_worker_latency_seconds) 增长。重试次数和 [`langsmith_ingestion_worker_to_store_latency_seconds`](/langsmith/self-host-smithdb-metrics#langsmith_ingestion_worker_to_store_latency_seconds) 保持稳定。 | ingest queue worker 数量不足。 |
-| 重试次数或 `langsmith_ingestion_worker_to_store_latency_seconds` 增长。 | 写入缓慢或失败。请参见 [写入 SmithDB 失败或缓慢](#writes-to-smithdb-fail-or-are-slow)。 |
+| ingestion 积压变旧，但写入 SmithDB 并未变慢，也没有失败。 | ingest queue worker 数量不足。 |
+| 写入 SmithDB 缓慢，或 LangSmith 会重试写入。 | 写入缓慢或失败。请参见 [写入 SmithDB 失败或缓慢](#writes-to-smithdb-fail-or-are-slow)。 |
 | Redis 内存接近其限额，或 Redis 逐出键。 | 相对于积压来说，Redis 太小。 |
-| 一个 Redis 分片的 CPU 使用率远高于其他分片。 | 队列负载集中在同一个分片上。更多 worker 会增加该分片的连接数。 |
 
 ### 减少积压
 
@@ -44,22 +41,17 @@ LangSmith 会把每个新 run 保留在 Redis 中，直到某个 ingest queue wo
 
 SmithDB ingestion 会把 run 作为 segment 写入 object storage，并在 metastore 中记录每个 segment 的元数据。只有当这两个步骤都成功时，写入才算持久化。如果写入失败，LangSmith 会从 Redis 重试，随后 ingestion 积压会增加。
 
-**告警**：[5. 写入失败](/langsmith/self-host-smithdb-alerts#5-writes-fail)、[8. 写入缓慢](/langsmith/self-host-smithdb-alerts#8-writes-are-slow)。
-
 | 你看到的现象 | 原因 |
 |---|---|
-| [`ingest_flush_count`](/langsmith/self-host-smithdb-metrics#ingest_flush_count) 显示失败，且 [`object_store_op_duration`](/langsmith/self-host-smithdb-metrics#object_store_op_duration) 显示 `put` 错误。 | object storage 拒绝写入。请检查 bucket、其访问权限以及到它的网络。 |
-| `object_store_op_duration` 的 `put` 延迟与 [`ingest_batch_latency`](/langsmith/self-host-smithdb-metrics#ingest_batch_latency) 同时增长。 | object storage 或到它的网络缓慢。 |
-| [`ingest_flush_duration`](/langsmith/self-host-smithdb-metrics#ingest_flush_duration) 增长，但 object storage 仍然很快。 | metastore 缓慢。请参见 [metastore 容量耗尽](#the-metastore-runs-out-of-capacity)。 |
-| [flush 信号量](/langsmith/self-host-smithdb-metrics#semaphore_permits_in_use-semaphore_max_permits)已满，或 ingestion pod 受到 CPU 限流。 | 对当前负载而言，ingestion pod 过小。请增加 replica，或选择更大的[层级](/langsmith/self-host-smithdb-scale#baseline-tiers)。 |
+| 你的云提供商显示 bucket 出现错误或高延迟。 | object storage 拒绝写入，或自身缓慢。请检查 bucket、其访问权限以及到它的网络。如果 SmithDB 无法访问 bucket，请参见[配套基础设施](/langsmith/self-host-smithdb-troubleshooting#supporting-infrastructure)。 |
+| metastore 繁忙，或接近其连接数限制。 | metastore 缓慢。请参见 [metastore 容量耗尽](#the-metastore-runs-out-of-capacity)。 |
+| ingestion pod 受到 CPU 限流。 | 对当前负载而言，ingestion pod 过小。请增加 replica，或选择更大的[层级](/langsmith/self-host-smithdb-scale#baseline-tiers)。 |
 | ingestion pod 重启。 | pod 重启时，其正在处理的请求会失败。请参见 [SmithDB pod 不健康](#smithdb-pods-are-not-healthy)。 |
-| LangSmith 重试次数增加，但 ingestion pod 未报告失败请求。 | ingest queue 无法连接到 SmithDB。请在 ingest queue 日志中搜索 `Unavailable` 错误，并检查两者之间的所有 proxy 和 service mesh。 |
+| ingest queue 日志显示 `Unavailable` 错误。 | ingest queue 无法连接到 SmithDB。proxy 或 service mesh 阻止了连接。请参见[配套基础设施](/langsmith/self-host-smithdb-troubleshooting#supporting-infrastructure)。 |
 
 ## metastore 容量耗尽
 
 metastore 是 SmithDB 的 PostgreSQL 数据库。SmithDB 会在 metastore 中记录其写入的每个 segment 的元数据。metastore 还会保存新 feedback，直到 compaction 将其迁走。metastore 缓慢会同时导致 ingestion、查询和 compaction 变慢。当没有可用连接或存储空间时，写入就会失败。
-
-**告警**：[7. metastore 已饱和](/langsmith/self-host-smithdb-alerts#7-the-metastore-is-saturated)。
 
 | 你看到的现象 | 原因 |
 |---|---|
@@ -73,16 +65,15 @@ metastore 是 SmithDB 的 PostgreSQL 数据库。SmithDB 会在 metastore 中记
 
 SmithDB ingestion 会写入许多小 segment。compaction 将它们合并成数量更少、更大的 segment。如果 compaction 落后，每个查询都必须打开更多 segment。随后查询会变慢、超时，或被 SmithDB 拒绝。
 
-**告警**：[6. 查询失败](/langsmith/self-host-smithdb-alerts#6-queries-fail)、[9. 查询缓慢](/langsmith/self-host-smithdb-alerts#9-queries-are-slow)、[10. compaction 落后](/langsmith/self-host-smithdb-alerts#10-compaction-falls-behind)、[11. compaction 停止或失败](/langsmith/self-host-smithdb-alerts#11-compaction-stops-or-fails)。
-
 ### 找出 compaction 延迟的原因
 
 | 你看到的现象 | 原因 |
 |---|---|
-| pending job 增长，且 compaction worker 已达到最大 replica 数量。 | compaction worker 数量不足。 |
-| 大多数 worker 持续接近其[容量限额](/langsmith/self-host-smithdb-metrics#compaction_worker_capacity_used-compaction_worker_capacity_limit)，且[最旧的 pending job](/langsmith/self-host-smithdb-metrics#compaction_queue_oldest_pending_created_at_seconds)变得更旧。 | 大型 job 在等待有足够空闲容量的 worker。这些 worker 需要更多内存。 |
-| 某一类 job 在 [`compaction_job_completion`](/langsmith/self-host-smithdb-metrics#compaction_job_completion) 中反复失败，且 compaction worker 被 OOM kill。 | 该类 job 对 worker 内存来说过大。请在 compaction worker 日志中搜索 `Job failed` 和 `job_kind`。 |
-| job 在等待，但 [`compaction_worker_running_tasks`](/langsmith/self-host-smithdb-metrics#compaction_worker_running_tasks) 始终为 0。 | worker 未运行，或无法连接到 compaction scheduler。请检查 worker pod 和 scheduler pod 是否发生重启。 |
+| compaction 积压增加，且 compaction worker 已达到最大 replica 数量。 | compaction worker 数量不足。 |
+| compaction job 在队列中等待数小时，但 compaction worker 低于其最大 replica 数量。 | 大型 job 在等待有足够空闲容量的 worker。autoscaler 按 CPU 扩缩容，因此不会为这些 job 增加 worker。请为 worker 分配更多内存，或[按 pending job 扩缩](/langsmith/self-host-smithdb-scale#scale-with-keda-instead)。 |
+| compaction worker 被 OOM kill。 | 这些 job 对 worker 内存来说过大。请为 worker 分配更多内存。 |
+| compaction job 在等待，但没有 compaction worker pod 运行，或 pod 重启。 | worker 未运行，或无法连接到 compaction scheduler。请检查 worker pod 和 scheduler pod。请参见 [SmithDB pod 不健康](#smithdb-pods-are-not-healthy)。 |
+| 某一类 compaction job 持续失败，但 worker 没有被 OOM kill。 | 这些 job 往往对每个 worker 的容量来说都过大，因此 SmithDB 不会运行它们，而是直接判定失败。随后 compaction service 会记录 `Compaction job exceeds polling worker maximum capacity`。请为 worker 分配更多内存。如果找不到这条日志，请在 compaction worker 日志中搜索 `Job failed`，并通过 [Support Portal](https://support.langchain.com/) 将日志行发送给 LangChain。 |
 
 ### 找出查询缓慢或失败的原因
 
@@ -90,34 +81,30 @@ SmithDB ingestion 会写入许多小 segment。compaction 将它们合并成数�
 
 | 你看到的现象 | 原因 |
 |---|---|
-| [扫描分区](/langsmith/self-host-smithdb-metrics#query_fanout_partitions)和 pending compaction job 增长。 | compaction 延迟。 |
-| [`query_fanout_limit_exceeded_total`](/langsmith/self-host-smithdb-metrics#query_fanout_limit_exceeded_total) 增长。 | 查询必须打开超过 10,000 个扫描分区。compaction 延迟，或客户端查询的时间范围非常宽。 |
-| [admission 队列](/langsmith/self-host-smithdb-metrics#query_admission_queue_length)非空、[拒绝请求](/langsmith/self-host-smithdb-metrics#query_admission_queue_rejections_total)，或 query pod 被 OOM kill。 | query pod 内存不足。请参见[一类查询负载拖慢其他查询](#one-kind-of-query-load-slows-down-other-queries)。 |
-| SmithDB 拒绝查询（`status` `8`），但上述两个拒绝计数器均未增长。 | 一个查询所需的内存超过单个操作可使用的内存。请按 `path` 拆分失败请求，以在提高限额前找出请求类型。 |
-| 所有组件上的 [`object_store_op_duration`](/langsmith/self-host-smithdb-metrics#object_store_op_duration) 同时增长。 | object storage 或到它的网络缓慢。 |
+| compaction 积压很高。 | compaction 延迟。请参见[帮助 compaction 跟上](#help-compaction-keep-up)。 |
+| compaction 跟得上时，query pod 被 OOM kill，或查询超时或被拒绝。 | query pod 内存不足。请参见[一类查询负载拖慢其他查询](#one-kind-of-query-load-slows-down-other-queries)。 |
+| 你的云提供商显示 bucket 出现高延迟。 | object storage 或到它的网络缓慢。 |
 | query pod 重启。 | pod 重启时，其正在处理的请求会失败。请参见 [SmithDB pod 不健康](#smithdb-pods-are-not-healthy)。 |
-| 只有部分请求缓慢，且它们覆盖的时间范围很宽。 | 这些查询读取了过多数据。 |
+| 以上都不是。 | 请通过 [Support Portal](https://support.langchain.com/) 联系 LangChain。 |
 
 ### 帮助 compaction 跟上
 
 - **增加 compaction worker。** 默认情况下，autoscaler 按 CPU（而不是按 pending job）扩缩 compaction worker。要按 pending job 扩缩，请参见[改用 KEDA 扩缩](/langsmith/self-host-smithdb-scale#scale-with-keda-instead)。如果 worker 已达到最大 replica 数量，请提高最大值。
-- 如果 compaction worker 被 OOM kill，或其中大部分持续接近容量限额，请**为其分配更多内存**。worker 容量是 pod 内存限额的 80%，因此更多内存可以让更大的 job 运行。选择更大的[层级](/langsmith/self-host-smithdb-scale#baseline-tiers)，或设置 compaction worker 的资源。
+- 如果 compaction worker 被 OOM kill，或大型 job 在队列中等待数小时，请**为其分配更多内存**。worker 容量是 pod 内存限额的 80%，因此更多内存可以让更大的 job 运行。选择更大的[层级](/langsmith/self-host-smithdb-scale#baseline-tiers)，或设置 compaction worker 的资源。
 - **限制查询的时间范围。** 不带开始时间进行查询的脚本和 API 客户端会让 SmithDB 读取所有日期的数据。
 - **使用基于时间的 trace ID。** 如果你的应用程序自行设置 run 或 trace ID，请使用 UUIDv7 值。SmithDB 会利用 ID 中的时间定位某个 trace 的数据。随机 ID（例如 UUIDv4）会让查询和删除读取多得多的数据。
 
 ## 一类查询负载拖慢其他查询
 
-在 cluster 模式下，query 服务承载所有 SmithDB 读取。某一类繁重负载（例如大型项目上的 run 统计）可能拖慢所有其他查询。[专用查询服务](/langsmith/self-host-smithdb-scale#dedicated-query-services)会把一类负载移到它自己的 pod 上，这样你可以单独设定其规格并扩缩。
-
-**告警**：[2. feedback 丢失](/langsmith/self-host-smithdb-alerts#2-feedback-is-lost)。
+在 cluster 模式下，`query` 池默认承载所有 SmithDB 读取。某一类繁重负载（例如大型项目上的 run 统计）可能拖慢所有其他查询。[专用查询服务](/langsmith/self-host-smithdb-scale#dedicated-query-services)会把一类负载移到它自己的 pod 上，这样你可以单独设定其规格并扩缩。
 
 对于大型 deployment（例如 large [层级](/langsmith/self-host-smithdb-scale#baseline-tiers)），请启用专用查询服务。每个服务都需要自己的 replica，并使用 query 层级的资源。
 
-对于较小的 deployment，当你看到下表中某个服务的信号时，就启用该服务。要找出哪类请求占用 query pod，请按 `path` 拆分 [query pod 上的 `server_requests_duration`](/langsmith/self-host-smithdb-metrics#server_requests_duration-on-query-pods)。
+对于较小的 deployment，当你看到下表中某个服务的信号时，就启用该服务。
 
 | 服务 | 启用条件 |
 |---|---|
-| Stats query | 项目页面和仪表板加载缓慢，同时其他查询也变慢。当用户打开 run 很多或时间范围很长的项目时，query pod 内存耗尽，或 SmithDB 以 [`query_fanout_limit_exceeded_total`](/langsmith/self-host-smithdb-metrics#query_fanout_limit_exceeded_total) 拒绝查询。 |
+| Stats query | 项目页面和仪表板加载缓慢，同时其他查询也变慢。当用户打开 run 很多或时间范围很长的项目时，query pod 被 OOM kill，或查询失败。 |
 | Mutations | query pod 承受负载时，feedback 和 run 删除失败或延迟。ingest queue 日志显示带 `Unavailable` 代码的 `IngestFeedback` 错误。没有该服务时，feedback 写入和删除会在 query pod 上运行。当这些 pod 重启时，feedback 写入也会失败。 |
 | Run rules | 你有很多 automation 规则或在线评估器，并且规则运行时查询延迟上升。超时的规则查询会被重试，这会给 SmithDB 和 LangSmith PostgreSQL 数据库增加负载。 |
 
@@ -125,20 +112,26 @@ query pod 常常用尽全部内存，而 CPU 仍保持较低。在这种情况�
 
 ## SmithDB pod 不健康
 
-重启的 SmithDB pod 会停止正在进行的工作：写入、查询和 compaction job。一个没有可用 pod 的组件不会发送任何指标，因此使用其指标的告警不会触发。
-
-**告警**：[12. 组件没有 pod](/langsmith/self-host-smithdb-alerts#12-a-component-has-no-pods)、[13. pod 频繁重启](/langsmith/self-host-smithdb-alerts#13-pods-restart-often)、[14. SmithDB panic](/langsmith/self-host-smithdb-alerts#14-smithdb-panics)。
+重启的 SmithDB pod 会停止正在进行的工作：写入、查询和 compaction job。一个没有可用 pod 的组件不会发送任何指标，因此其指标所显示的问题会一直隐藏。
 
 运行 `kubectl describe pod <pod>`，并使用 `kubectl logs -p <pod>` 读取上一个容器的日志。然后与下表对比：
 
 | 你看到的现象 | 原因 |
 |---|---|
-| `Last State` 为 `OOMKilled`。 | 内存限额对当前负载来说过低。请增加该组件的内存，或选择更大的[层级](/langsmith/self-host-smithdb-scale#baseline-tiers)。请将 [`sys_jemalloc_resident_bytes`](/langsmith/self-host-smithdb-metrics#sys_jemalloc_resident_bytes) 与限额进行比较。 |
+| `Last State` 为 `OOMKilled`。 | 内存限额对当前负载来说过低。请增加该组件的内存，或选择更大的[层级](/langsmith/self-host-smithdb-scale#baseline-tiers)。请将 [pod 的内存用量](/langsmith/self-host-smithdb-metrics#pod-resources) 与限额进行比较。 |
 | pod 一直处于 `Pending` 状态。 | Kubernetes 无法调度它。CPU、内存或存储请求无法放入某个节点。 |
 | pod 正在运行，但 readiness probe 失败。 | SmithDB 进程未及时响应健康检查。该健康检查只测试进程是否能响应。请读取该 pod 的日志，并检查其 CPU 和内存使用情况。 |
 | pod 无法拉取镜像。 | 集群无法访问镜像仓库，或没有访问权限。 |
 | pod 启动时崩溃，其日志显示 metastore 连接被拒绝或 object storage 访问被拒。 | 与配套基础设施的连接失败。请参见 [配套基础设施](/langsmith/self-host-smithdb-troubleshooting#supporting-infrastructure)。 |
-| SmithDB 日志中出现带有 `backtrace` 字段的行，或包含 `thread panicked` 的行。 | panic：SmithDB 内部缺陷。 |
+| SmithDB 日志中出现带有 `backtrace` 字段的行，或包含 `thread panicked` 的行。 | panic：SmithDB 内部缺陷。请通过 [Support Portal](https://support.langchain.com/) 将日志行发送给 LangChain。 |
+
+## 另请参阅 {#see-also}
+
+- [推荐的 SmithDB 告警](/langsmith/self-host-smithdb-alerts)
+- [必备 SmithDB 指标](/langsmith/self-host-smithdb-metrics)
+- [SmithDB 如何处理数据](/langsmith/self-host-smithdb-data-paths)
+- [按规模配置 SmithDB](/langsmith/self-host-smithdb-scale)
+- [故障排查 SmithDB](/langsmith/self-host-smithdb-troubleshooting)
 
 ---
 

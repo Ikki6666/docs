@@ -100,6 +100,72 @@ model identifier 必须符合 provider 期望的格式。有些 provider 使用�
 要选择 API 或设置存储选项，请配置 `ChatOpenAI` 实例或调用 `initChatModel`。把生成的模型实例传给 `createDeepAgent({ model })`，以便保留这些设置。
 
 
+### OpenAI 兼容端点
+
+
+
+Deep Agents middleware 会以结构化的 `contentBlocks`（`[{ type: "text", text: "..." }]`）形式把指令追加到 system prompt。OpenAI 的 [Chat Completions API](https://platform.openai.com/docs/api-reference/chat/create#chat_create-messages) 接受 `system` 消息使用文本内容部分数组，[`ChatOpenAI`](https://reference.langchain.com/javascript/langchain-openai/ChatOpenAI) 会原样转发。
+
+一些 OpenAI 兼容的 proxy 和推理服务器只接受纯字符串形式的 `system` 消息 `content`。面对这些端点时，数组格式的 system 消息会无法通过校验，或者会静默丢弃 system prompt。
+
+要在每次请求前把 system 消息的内容展平为单个字符串，请继承 `ChatOpenAI`，并在 `useResponsesApi: false` 时覆盖 `_generate`、`_streamResponseChunks` 和 `_streamChatModelEvents`：
+
+```typescript
+import {
+  type BaseMessage,
+  SystemMessage,
+} from "@langchain/core/messages";
+import { ChatOpenAI } from "@langchain/openai";
+import { createDeepAgent } from "deepagents";
+
+function flattenSystemMessages(messages: BaseMessage[]): BaseMessage[] {
+  return messages.map((message) =>
+    SystemMessage.isInstance(message) && Array.isArray(message.content)
+      ? new SystemMessage(message.text)
+      : message
+  );
+}
+
+class FlatSystemChatOpenAI extends ChatOpenAI {
+  async _generate(messages, options, runManager) {
+    return super._generate(
+      flattenSystemMessages(messages),
+      options,
+      runManager
+    );
+  }
+
+  async *_streamResponseChunks(messages, options, runManager) {
+    yield* super._streamResponseChunks(
+      flattenSystemMessages(messages),
+      options,
+      runManager
+    );
+  }
+
+  async *_streamChatModelEvents(messages, options, runManager) {
+    yield* super._streamChatModelEvents(
+      flattenSystemMessages(messages),
+      options,
+      runManager
+    );
+  }
+}
+
+const model = new FlatSystemChatOpenAI({
+  model: "my-model",
+  apiKey: "your-api-key",
+  configuration: {
+    baseURL: "https://your-proxy.example.com/v1",
+  },
+  useResponsesApi: false,
+});
+const agent = createDeepAgent({ model });
+```
+
+在这些模型方法中展平内容可以覆盖由 [`SkillsMiddleware`](https://reference.langchain.com/javascript/deepagents/middleware/createSkillsMiddleware) 和 [`MemoryMiddleware`](https://reference.langchain.com/javascript/deepagents/middleware/createMemoryMiddleware) 追加的段落。这些 middleware 层会在 [Deep Agents 栈](/oss/javascript/deepagents/customization#deep-agents-stack)中用户提供的 `middleware` 之后运行。因此，如果 `wrapModelCall` [middleware](/oss/javascript/langchain/middleware/custom#wrap-style-hooks) hook 把 `new SystemMessage(request.systemMessage.text)` 传给 `handler`，就会漏掉这些段落。通用 proxy 设置请参见 [OpenAI-compatible endpoints](/oss/javascript/concepts/providers-and-models#openai-compatible-endpoints)。
+
+
 ## 运行时选择模型
 
 如果你的应用允许用户选择模型（例如在 UI 里使用下拉菜单），可以通过 [middleware](/oss/javascript/langchain/middleware) 在运行时切换模型，而不必重建 agent。

@@ -1,0 +1,259 @@
+---
+title: 从群组命名约定迁移到用户组
+sidebarTitle: 迁移到用户组
+description: 将遵循命名约定的 SCIM 或 SSO Groups Sync 群组中的工作区访问权限迁移到从身份提供商同步的用户组。
+---
+
+import MigrateToUserGroupsPy from '/snippets/python/code-samples/migrate-to-user-groups-py.mdx';
+import VerifyAccessPy from '/snippets/python/code-samples/verify-access-py.mdx';
+
+本指南将工作区访问权限迁移到从 IdP 同步的[用户组](/langsmith/user-groups#sync-user-group-members-from-your-identity-provider)。本指南适用于遵循[群组命名约定](/langsmith/user-management#group-naming-convention)的 [SCIM](/langsmith/user-management#set-up-scim-for-your-organization) 和 [SSO Groups Sync](/langsmith/user-management#sso-groups-sync-alternative) 群组。
+
+迁移后，你的 IdP 群组可以使用任意名称。
+
+<Note>
+**用户组不会设置[组织角色](/langsmith/rbac#organization-roles)。** 请保留仅设置组织角色的群组，例如 `LS:Organization Admins`。
+</Note>
+
+## 迁移如何运作 {#how-the-migration-works}
+
+1. **脚本会为每个旧群组创建一个用户组。** 用户组持有[工作区角色](/langsmith/rbac#workspace-roles)，并按名称关联到该 IdP 群组。
+2. **IdP 会在下一次[同步](/langsmith/user-groups#sync-behavior)时填充该用户组。** 在切换完成前，每个成员会同时持有两次该角色。其访问权限不会改变。
+3. **你重命名该 IdP 群组。** 命名约定不再适用，用户组则保留访问权限。
+
+```mermaid
+flowchart TB
+  subgraph p1["之前"]
+    direction LR
+    a1["IdP 群组<br/>LS:Organization User<br/>:Prod:Editor"] -- "通过 SCIM 或 SSO 获得 Editor" --> m1["成员"]
+  end
+  subgraph p2["脚本运行后"]
+    direction LR
+    a2["IdP 群组<br/>LS:Organization User<br/>:Prod:Editor"] -- "通过 SCIM 或 SSO 获得 Editor" --> m2["成员"]
+    u2["用户组<br/>LS:Organization User<br/>:Prod:Editor"] -. "尚无成员" .-> m2
+  end
+  subgraph p3["同步后"]
+    direction LR
+    a3["IdP 群组<br/>LS:Organization User<br/>:Prod:Editor"] -- "通过 SCIM 或 SSO 获得 Editor" --> m3["成员"]
+    a3 -- "名称匹配" --> u3["用户组"] -- "通过用户组获得 Editor" --> m3
+  end
+  subgraph p4["重命名 IdP 群组后"]
+    direction LR
+    a4["IdP 群组<br/>prod-editors"] -- "名称匹配" --> u4["用户组"] -- "通过用户组获得 Editor" --> m4["成员"]
+  end
+  p1 -- "运行 migrate_to_user_groups.py" --> p2 -- "等待一次同步" --> p3 -- "在 IdP 中重命名" --> p4
+```
+
+## 脚本如何命名用户组 {#how-the-script-names-user-groups}
+
+脚本会为每个旧群组创建一个用户组，并使用旧群组的名称和工作区角色。成员相同的旧群组则会合并为一个用户组。其名称由它授予的 `workspace:role` 对组成，例如 `Prod:Editor Staging:Admin`。报告会在 `idp_groups_to_create` 下列出这些名称，你需要在 IdP 中创建它们。传入 `--one-per-group` 可跳过合并。
+
+脚本通过两种方式查找旧群组名称：
+
+- **SCIM**：LangSmith 会存储每个成员的 IdP 群组名称，脚本会使用这些名称。
+- **SSO Groups Sync**：LangSmith 不存储 groups claim，因此脚本会使用组织的[分隔符](/langsmith/user-management#configure-custom-separator)，将每个名称重建为 `LS:<organization role>:<workspace>:<workspace role>`。如果你的群组名称不以 `LS` 和分隔符开头，请将名称开头的文本传给 `--prefix`，例如 `--prefix "Groups-"`。
+
+## 准备工作 {#prerequisites}
+
+- 已为你的组织启用用户组。在自托管部署上，这需要 LangSmith 0.18 或更高版本。请参阅[启用用户组](/langsmith/user-groups#enable-user-groups-for-self-hosted-deployments)。
+- [Organization Admin](/langsmith/rbac#organization-admin) 的 [API 密钥](/langsmith/create-account-api-key)
+- 你的组织 ID，可从 **Settings** > **Organization** 获取
+- Python 3 和 [jq](https://jqlang.org/download/)。脚本不使用其他 Python 包。
+
+将[脚本](#scripts)部分的两份脚本分别保存为 `migrate_to_user_groups.py` 和 `verify_access.py`。然后设置：
+
+```bash
+export LANGSMITH_ENDPOINT="https://api.smith.langchain.com"  # or your self-hosted or regional URL
+export LANGSMITH_API_KEY="<api-key>"
+export LANGSMITH_ORGANIZATION_ID="<organization-id>"
+```
+
+**组织角色**：诸如 `LS:Organization User:Prod:Editor` 的工作区群组还会设置成员的组织角色。要在切换后保留该角色，请在切换前为这些成员提供一个仅设置组织角色的群组，例如 `LS:Organization User`。
+
+<Tabs>
+<Tab title="SCIM">
+
+如果没有仅设置组织角色的群组，SCIM 会在切换后将成员设置为 [Organization User](/langsmith/rbac#organization-user)。第 2 步生成的 `plan.json` 会在 `org_roles_without_own_group` 下列出受影响的角色。
+
+</Tab>
+<Tab title="SSO Groups Sync">
+
+如果没有仅设置组织角色的群组，SSO Groups Sync 会在切换后将成员设置为 [Organization Viewer](/langsmith/rbac#organization-viewer)。
+
+</Tab>
+</Tabs>
+
+## 迁移 {#migrate}
+
+<Steps>
+<Step title="对当前访问权限制作快照">
+
+```bash
+python3 verify_access.py > access-before.json
+```
+
+快照会记录每个成员的工作区角色，包括来自用户组的角色。
+
+</Step>
+<Step title="预览迁移">
+
+```bash
+python3 migrate_to_user_groups.py > plan.json
+```
+
+脚本接受两个选项：
+
+- `--one-per-group`：跳过[合并](#how-the-script-names-user-groups)。
+- `--prefix`：你的 [SSO 群组名称](#how-the-script-names-user-groups)开头的文本。默认值为 `LS` 和分隔符，例如 `LS:`。
+
+在 SSO Groups Sync 下，将 `plan.json` 中的名称与你的 IdP 群组名称进行比较。
+
+</Step>
+<Step title="运行迁移">
+
+```bash
+python3 migrate_to_user_groups.py --plan plan.json --execute > migration-report.json
+```
+
+脚本会创建 `plan.json` 中的用户组。要更改某个用户组，请先编辑其 `name`、`idp_group_name` 或 `grants`。
+
+</Step>
+<Step title="确认没有变化">
+
+```bash
+python3 verify_access.py --before access-before.json
+```
+
+确认输出中包含 `access unchanged`。否则，输出会列出访问权限与快照不同的每个成员。脚本不会添加成员。如果此处出现差异，原因来自其他方面，例如运行期间发生的同步或手动更改。继续之前请先调查。
+
+</Step>
+<Step title="等待一次同步">
+
+针对 `migration-report.json` 中 `idp_groups_to_create` 下列出的每个 IdP 群组，按所示成员创建群组。使用 `--one-per-group` 时，该列表为空。
+
+<Tabs>
+<Tab title="SCIM">
+
+SCIM 会在 IdP 下一次推送时填充每个用户组，无论是按计划推送还是因变更而推送。
+
+</Tab>
+<Tab title="SSO Groups Sync">
+
+SSO Groups Sync 会在每个成员下次登录时填充每个用户组。
+
+</Tab>
+</Tabs>
+
+继续之前，请在 LangSmith 中确认每个用户组都列出了其成员。
+
+</Step>
+<Step title="切换群组">
+
+为每个 IdP 群组选择任意新名称，例如 `prod-editors`。你可以一次切换所有群组，也可以先切换一个群组作为试点。
+
+首先，将用户组关联到新名称。列出需要新名称的用户组：
+
+```bash
+jq -r '.user_groups[] | select(.merged_from == []) | .name' migration-report.json
+```
+
+对每个用户组，打开 Organization **Settings** > **User Groups** 下的该用户组，并将 **IdP group** 设置为新名称。
+
+然后更新你的 IdP。切换会在下一次同步时生效。
+
+<Tabs>
+<Tab title="SCIM">
+
+1. 对于上面列表中的每个用户组，在 IdP 中创建一个使用新名称且成员相同的群组。删除旧群组。
+2. 从你的 IdP 中移除以下群组：
+
+   ```bash
+   jq -r '.user_groups[].merged_from[]' migration-report.json
+   ```
+
+3. 从你的 IdP 触发一次推送，或等待其下一次推送。
+
+</Tab>
+<Tab title="SSO Groups Sync">
+
+1. 对于上面列表中的每个用户组，在 IdP 中将群组重命名为新名称。
+2. 从你的 IdP 中移除以下群组：
+
+   ```bash
+   jq -r '.user_groups[].merged_from[]' migration-report.json
+   ```
+
+3. 让每个成员登录。
+
+</Tab>
+</Tabs>
+
+</Step>
+<Step title="验证">
+
+```bash
+python3 verify_access.py --before access-before.json
+```
+
+确认输出中包含 `access unchanged`。否则，输出会列出访问权限与快照不同的每个成员。缺少某个工作区角色意味着用户组没有匹配重命名后的 IdP 群组。修正用户组的 **IdP group** 名称，等待一次同步，然后再次运行检查。
+
+要立即恢复访问权限，请恢复旧的 IdP 群组。下一次同步会恢复命名约定所授予的角色。
+
+<Tabs>
+<Tab title="SCIM">
+
+创建一个使用旧名称且成员相同的 IdP 群组。
+
+</Tab>
+<Tab title="SSO Groups Sync">
+
+将 IdP 群组重命名回旧名称。
+
+</Tab>
+</Tabs>
+
+如需进一步确认用户可以执行哪些操作，请让一位试点用户登录并在迁移后的工作区中执行操作。例如，让 Editor 创建一个 tracing 项目。
+
+</Step>
+</Steps>
+
+## 需要了解的行为 {#behavior-to-know}
+
+### 计划和报告文件 {#plan-and-report-files}
+
+`plan.json` 列出要创建的每个用户组、其工作区角色，以及在 `members_from_idp_group` 下预期从其 IdP 群组获得的成员。在 SSO Groups Sync 下，该列表来自当前角色，而不是来自 IdP。`affected_members` 按人员列出相同的数据。
+
+### 重新运行 {#reruns}
+
+重新运行会跳过名称已存在的任何用户组。即使先前的运行在添加工作区角色或 IdP 链接之前停止，也会跳过它。要完成中断的运行，请在 LangSmith 中删除不完整的用户组，然后重新运行。每次运行的报告都会列出它创建的内容。
+
+### 已同步成员 {#synced-members}
+
+不要手动向已同步的用户组添加成员。下一次同步会将其成员重置为 IdP 群组中的成员。
+
+## 脚本 {#scripts}
+
+### migrate_to_user_groups.py
+
+<MigrateToUserGroupsPy />
+
+### verify_access.py
+
+<VerifyAccessPy />
+
+## 另请参阅 {#see-also}
+
+- [用户组](/langsmith/user-groups)
+- [群组命名约定](/langsmith/user-management#group-naming-convention)
+- [SSO Groups Sync](/langsmith/user-management#sso-groups-sync-alternative)
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/migrate-to-user-groups.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>
