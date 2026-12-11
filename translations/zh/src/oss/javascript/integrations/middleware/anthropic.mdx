@@ -11,7 +11,7 @@ description: "使用 LangChain JavaScript 集成 Anthropic middleware。"
 
 ## Prompt caching
 
-通过在 Anthropic 的服务器上缓存静态或重复的 prompt 内容，例如 system prompts、tool definitions 和 conversation history，来降低成本和延迟。这个 middleware 实现了**会话式缓存策略**，会在 system message、tool definitions 和最新的 user message 上放置明确的缓存断点，从而让整段对话历史都能在后续 API 调用中被缓存和复用。
+通过在 Anthropic 的服务器上缓存静态或重复的 prompt 内容，例如 system prompts、tool definitions 和 conversation history，来降低成本和延迟。这个 middleware 会自动启用 prompt caching。Anthropic 会将缓存断点放在请求中最后一个可缓存的 block 上。
 
 Prompt caching 适用于以下场景：
 
@@ -21,18 +21,18 @@ Prompt caching 适用于以下场景：
 - 对降低 API 成本和延迟要求很高的高吞吐部署
 
 <Tip>
-    对于更简单的场景，你也可以在 chat model 上通过在调用时传入 `cache_control` 来使用 [prompt caching](/oss/integrations/chat/anthropic#prompt-caching)，无需 middleware。若你需要显式控制 system prompts 和 tool definitions 上的缓存断点，推荐使用 middleware。
+    对于更简单的场景，你也可以在 chat model 上通过在调用时传入 `cache_control` 来使用 [prompt caching](/oss/integrations/chat/anthropic#prompt-caching)，无需 middleware。使用 middleware 可以在 agent 模型调用达到消息数阈值后启用缓存。
 </Tip>
 
 <Info>
-    进一步了解 [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#cache-limitations) 的策略和限制。
+    Anthropic 只会缓存满足[模型最低 token 数](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#cache-limitations)的前缀。
 </Info>
 
 ```typescript
-import { createAgent, anthropicPromptCachingMiddleware } from "langchain";
+import { anthropicPromptCachingMiddleware, createAgent } from "langchain";
 
 const agent = createAgent({
-  model: "claude-sonnet-4-6",
+  model: "anthropic:claude-sonnet-4-6",
   systemPrompt: "<Your long system prompt here>",
   middleware: [anthropicPromptCachingMiddleware({ ttl: "5m" })],
 });
@@ -44,41 +44,39 @@ const agent = createAgent({
     缓存内容的生存时间。有效值：`'5m'` 或 `'1h'`
 </ParamField>
 
+<ParamField body="minMessagesToCache" type="number" default="3">
+    middleware 启用缓存前所需的最少消息数。system prompt 计为一条消息。
+</ParamField>
+
 </Accordion>
 
 <Accordion title="Full example">
 
-这个 middleware 会缓存每次请求中直到最新消息为止的全部内容。在 TTL 窗口内，也就是 5 分钟或 1 小时，后续请求会直接从缓存中读取此前出现过的内容，而不是重新处理，从而显著降低成本和延迟。
+将 `minMessagesToCache` 设置为 `1`，即可在第一次请求时启用缓存。将占位符替换为长度足以满足模型最低 token 数的 system prompt。
 
-**工作方式：**
-1. 第一次请求：system prompt、tools 和用户消息 *"Hi, my name is Bob"* 被发送到 API，并写入缓存
-2. 第二次请求：缓存内容，也就是 system prompt、tools 和第一条消息，会从缓存中读取。只需要处理新消息 *"What's my name?"*，以及模型对第一次请求的响应
-3. 后续每一轮都延续这一模式，每次请求都会复用已缓存的对话历史
+将第一次调用的 messages 传给第二次调用，以保留 prompt 前缀。在缓存 TTL 内，Anthropic 可以复用匹配的前缀，而不是重新处理。
 
 ```typescript
-import { createAgent, HumanMessage, anthropicPromptCachingMiddleware } from "langchain";
-
-const LONG_PROMPT = `
-Please be a helpful assistant.
-
-<Lots more context ...>
-`;
+import {
+  anthropicPromptCachingMiddleware,
+  createAgent,
+  HumanMessage,
+} from "langchain";
 
 const agent = createAgent({
-  model: "claude-sonnet-4-6",
-  systemPrompt: LONG_PROMPT,
-  middleware: [anthropicPromptCachingMiddleware({ ttl: "5m" })],
+  model: "anthropic:claude-sonnet-4-6",
+  systemPrompt: "<Your long system prompt here>",
+  middleware: [
+    anthropicPromptCachingMiddleware({ minMessagesToCache: 1, ttl: "5m" }),
+  ],
 });
 
-// First invocation: Creates cache with system prompt, tools, and "Hi, my name is Bob"
-await agent.invoke({
-  messages: [new HumanMessage("Hi, my name is Bob")]
+const first = await agent.invoke({
+  messages: [new HumanMessage("Hi, my name is Bob")],
 });
 
-// Second invocation: Reuses cached system prompt, tools, and previous messages
-// Only processes the new message "What's my name?" and the previous AI response
-const result = await agent.invoke({
-  messages: [new HumanMessage("What's my name?")]
+const second = await agent.invoke({
+  messages: [...first.messages, new HumanMessage("What's my name?")],
 });
 ```
 
