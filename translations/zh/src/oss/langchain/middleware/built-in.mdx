@@ -37,7 +37,7 @@ LangChain 提供了一组适用于常见场景的预构建 middleware。每个 m
 | [LLM tool selector](#llm-tool-selector) | 在调用主模型之前，用 LLM 选择相关工具。 |
 | [Model router](#model-router) | 使用决策模型为每次 agent 运行选择模型。 |
 | [Auto mode](#auto-mode) | 使用决策模型在工具调用执行前拦截有风险的调用。 |
-| [Provider tool search](#provider-tool-search) | 把工具隐藏在 provider 的服务端工具搜索后面，按需展示。 |
+| [Tool search](#tool-search) | 按需发现被延后的工具，无需把每个 tool schema 都发送给模型。 |
 | [Shell tool](#shell-tool) | 向 agent 暴露一个持久化 shell 会话，用于执行命令。 |
 | [Filesystem](#filesystem-middleware) | 为 agent 提供文件系统，用于存储上下文和长期记忆。 |
 | [Subagent](#subagent) | 为 agent 增加生成子 agent 的能力。 |
@@ -828,6 +828,21 @@ const agent = createAgent({
 
 <ParamField body="*additional_models" type="string | BaseChatModel">
     依次尝试的其他备用模型。
+</ParamField>
+
+<ParamField body="fallback_on" type="tuple[type[Exception], ...] | Callable[[Exception], bool]" default="(Exception,)">
+    需要 `langchain>=1.6.0`。触发切换到下一个模型的异常类型，或一个同步谓词：它接收异常并在应继续尝试备用模型时返回 `True`。不匹配的异常会立即传播，不会尝试其余备用模型。LangGraph 控制流异常始终会直接传播，不经过此过滤器判断。同时适用于同步和异步调用。
+
+    ```python
+    # Tuple of exception types
+    ModelFallbackMiddleware("gpt-6.1-terra", fallback_on=(TimeoutError, ConnectionError))
+
+    # Synchronous predicate
+    def should_fallback(exc: Exception) -> bool:
+        return isinstance(exc, (TimeoutError, ConnectionError))
+
+    ModelFallbackMiddleware("gpt-6.1-terra", fallback_on=should_fallback)
+    ```
 </ParamField>
 :::
 
@@ -1824,9 +1839,7 @@ const agent = createAgent({
 
 :::python
 <Note>
-当 `apply_to_output=True` 时，`PIIMiddleware` 还会通过已注册的 stream transformer 对流式 wire output 进行 redact，包括 text delta、工具调用参数、工具输出和 state snapshot。需要 `langchain>=1.3.2`。参见[在 middleware 上注册 transformers](/oss/langchain/event-streaming#register-transformers-on-middleware)。
-
-流转换器会暂存每个文本块、工具调用参数和工具输出的最后 128 个字符，直到有更多文本到达或该块结束，然后对暂存的文本加上新增的增量运行检测器。跨增量拆分的匹配会在其任何部分被发送之前被检测到，只要整个匹配不超过 128 个字符。请将自定义检测器的匹配长度控制在 128 个字符以内：更长的匹配的开头可能会在其余部分到达之前就被发送。背景信息请参见 [OWASP AI Exchange：敏感输出处理](https://owaspai.org/go/sensitiveoutputhandling) 和 [流式护栏中的拆分边界泄漏](https://doi.org/10.5281/zenodo.22909585)。
+当 `apply_to_output=True` 时，`PIIMiddleware` 会在每次模型调用后检查最后一条 AI 消息，并在 agent state 中对其应用策略，因此最终结果和后续模型调用看到的都是已脱敏文本。`stream()` 的输出不会被脱敏：`messages` stream mode 中的模型 token、`updates` stream mode 中的模型步骤条目，以及检查前生成的 `values` snapshot，仍包含原始文本。
 </Note>
 
 **API reference:** @[`PIIMiddleware`]
@@ -2073,7 +2086,7 @@ function detector(content: string): PIIMatch[] {
 </ParamField>
 
 <ParamField body="apply_to_output" type="boolean" default="False">
-    在模型调用后检查 AI 消息。使用 `langchain>=1.3.2` 时，还会通过已注册的 stream transformer redact streamed wire output。
+    在模型调用后检查 AI 消息。脱敏应用于 agent state，而不是已经通过 `stream()` 流式发送的输出。
 </ParamField>
 
 <ParamField body="apply_to_tool_results" type="boolean" default="False">
@@ -2406,64 +2419,211 @@ agent = create_agent(
 
 
 :::python
-### Provider tool search
+### Tool search
 
-把选定工具延后到模型 provider 的 server-side tool search，让模型按需发现这些工具，而不是一开始就收到所有 tool schema。Provider tool search 适用于以下情况：
-
-- 在使用很多工具时减少 context 膨胀。
-- 通过只展示相关工具来提高工具选择准确性。
+`ToolSearchMiddleware` 让模型按需发现工具，而不是一开始就收到所有 tool schema。当 agent 拥有大量工具，但每个请求只需要其中少数几个时，请使用它。
 
 <Note>
-    需要支持 server-side tool search 的模型：Anthropic（Claude Sonnet 4+/Opus 4+/Haiku 4.5+）或 OpenAI（gpt-5.5+）。其他 provider 会抛出 `ValueError`。
+    Tool search 需要 `langchain>=1.6.0`。该 middleware 处于 beta 阶段。
 </Note>
 
-**API reference:** @[`ProviderToolSearchMiddleware`]
+**API reference:** @[`ToolSearchMiddleware`]
+
+在 `searchable_tools` 中传入工具名称或实例，或使用 `extras={"defer_loading": True}` 标记工具。未延后的工具仍可供模型使用。默认情况下，`tool_search` 最多返回五个关键词匹配结果。模型可以在后续模型调用中直接调用匹配的工具。
 
 ```python
 from langchain.agents import create_agent
-from langchain.agents.middleware import ProviderToolSearchMiddleware
+from langchain.agents.middleware import ToolSearchMiddleware
+from langchain.tools import tool
+
+
+@tool
+def lookup_order(order_id: str) -> str:
+    """Look up the delivery status of a customer order by ID."""
+    return "OUT_FOR_DELIVERY"
+
 
 agent = create_agent(
-    model="anthropic:claude-opus-4-8",
-    tools=[get_weather, lookup_order],
+    model="openai:gpt-6.1-sol",
+    tools=[lookup_order],
+    middleware=[ToolSearchMiddleware(searchable_tools=["lookup_order"])],
+)
+```
+
+| `loading` | 模型如何使用搜索结果 |
+|---|---|
+| `"bind"`（默认） | 将匹配的工具添加到后续模型请求中，以便模型直接调用它们。 |
+| `"dispatch"` | 返回匹配的 tool schema，供 `call_tool` 使用。搜索不会改变模型的工具列表，这有助于保留 prompt 缓存。 |
+| `None` | 返回匹配的 tool schema，但不添加执行这些工具的方式。请将此模式与 [interpreters](/oss/deepagents/interpreters) 或其他工具执行 middleware 配合使用。 |
+| `"native"` | 在支持的 Anthropic 和 OpenAI 模型上使用服务端搜索。不会自动回退到客户端搜索。 |
+
+对于客户端搜索，默认 retriever 是 `BM25ToolRetriever`。下方示例展示了语义工具搜索、与 code interpreter 配合使用，以及在运行时确定可搜索工具（例如按用户确定）的做法。
+
+<Accordion title="Semantic tool search">
+
+要进行语义匹配，请将 `EmbeddingToolRetriever` 作为 `retriever` 传入。可以使用 embeddings model 或 vector store 配置它。默认的内存存储需要 NumPy。不要在 native 模式下传入 retriever。
+
+此示例传入一个由 OpenAI embeddings 支持的显式 `InMemoryVectorStore`。请安装 `langchain-openai` 和 `numpy`。在第一个示例中使用这个 middleware 来搜索 `lookup_order`。
+
+```python
+from langchain.agents.middleware import EmbeddingToolRetriever, ToolSearchMiddleware
+from langchain_core.vectorstores import InMemoryVectorStore
+from langchain_openai import OpenAIEmbeddings
+
+vector_store = InMemoryVectorStore(OpenAIEmbeddings(model="text-embedding-3-small"))
+middleware = ToolSearchMiddleware(
+    retriever=EmbeddingToolRetriever(vectorstore=vector_store),
+    searchable_tools=["lookup_order"],
+)
+```
+
+</Accordion>
+
+<a id="provider-tool-search"></a>
+
+<Accordion title="Provider tool search">
+
+<Note>
+    需要支持服务端 tool search 的模型：Anthropic（Claude Sonnet 4+/Opus 4+/Haiku 4.5+）或 OpenAI（gpt-5.5+）。其他 provider 会抛出 `ValueError`。
+</Note>
+
+如果你已经使用 @[`ProviderToolSearchMiddleware`]，请在 `ToolSearchMiddleware` 上设置 `loading="native"`，以保留 provider 端搜索。保留你的 `searchable_tools` 列表或现有的 `defer_loading` 标记。在 provider 之间切换时，native 模式不会转换搜索历史。
+
+这些示例使用上文中定义的 `lookup_order` 工具。请为你使用的 provider 安装 `langchain-openai` 或 `langchain-anthropic`。
+
+<CodeGroup>
+
+```python OpenAI
+from langchain.agents import create_agent
+from langchain.agents.middleware import ToolSearchMiddleware
+
+agent = create_agent(
+    model="openai:gpt-6.1-sol",
+    tools=[lookup_order],
+    middleware=[ToolSearchMiddleware(loading="native", searchable_tools=["lookup_order"])],
+)
+```
+
+```python Anthropic
+from langchain.agents import create_agent
+from langchain.agents.middleware import ToolSearchMiddleware
+
+agent = create_agent(
+    model="anthropic:claude-opus-5-5",
+    tools=[lookup_order],
+    middleware=[ToolSearchMiddleware(loading="native", searchable_tools=["lookup_order"])],
+)
+```
+
+</CodeGroup>
+
+</Accordion>
+
+<Accordion title="Build a custom tool retriever">
+
+实现 `ToolRetriever`，以控制客户端搜索如何排序和过滤工具。middleware 会将查询、当前可搜索目录和工具运行时传入你的 `retrieve` 方法。按最佳优先顺序返回 `SearchHit` 对象。每个命中项包含目录中的一个工具以及一个可选分数。
+
+此示例匹配精确的工具名称，并忽略大小写：
+
+```python
+from collections.abc import Sequence
+
+from langchain.agents.middleware import ToolSearchMiddleware
+from langchain.agents.middleware.tool_search import SearchHit, ToolRetriever
+from langchain.tools import BaseTool, ToolRuntime
+
+
+class ExactNameRetriever(ToolRetriever):
+    def retrieve(
+        self, query: str, tools: Sequence[BaseTool], runtime: ToolRuntime
+    ) -> list[SearchHit]:
+        name = query.strip().casefold()
+        return [SearchHit(tool=tool) for tool in tools if tool.name.casefold() == name]
+
+
+middleware = ToolSearchMiddleware(
+    retriever=ExactNameRetriever(),
+    searchable_tools=["lookup_order"],
+)
+```
+
+在第一个示例中使用这个 middleware 替换默认 middleware。如果要在没有线程执行器的情况下异步运行检索，请用相同的参数和返回类型实现 `async def aretrieve`。否则，异步 agent 会在执行器中运行 `retrieve`。
+
+</Accordion>
+
+<Accordion title="Run discovered tools in a code interpreter">
+
+当模型应从代码中运行已发现的工具时，设置 `loading=None`。安装 `langchain-quickjs`，并将 `CodeInterpreterMiddleware` 放在 `ToolSearchMiddleware` 之前，以便 interpreter 在搜索向模型隐藏这些工具之前看到它们。将该工具加入 `ptc` 允许列表，并使用 `defer_loading` 标记它。该标记会让工具 schema 不进入 interpreter prompt，但不会从 interpreter 中移除该工具。
+
+```python
+from langchain.agents import create_agent
+from langchain.agents.middleware import ToolSearchMiddleware
+from langchain.tools import tool
+from langchain_quickjs import CodeInterpreterMiddleware
+
+
+@tool(extras={"defer_loading": True})
+def lookup_order(order_id: str) -> str:
+    """Look up the delivery status of a customer order by ID."""
+    return "OUT_FOR_DELIVERY"
+
+
+agent = create_agent(
+    model="openai:gpt-6.1-sol",
+    tools=[lookup_order],
     middleware=[
-        ProviderToolSearchMiddleware(searchable_tools=["lookup_order"]),
+        CodeInterpreterMiddleware(ptc=["lookup_order"]),
+        ToolSearchMiddleware(loading=None),
     ],
 )
 ```
 
-<Accordion title="Configuration options">
+`tool_search` 返回 schema 后，模型可以在 `eval` 中运行 `await tools.lookupOrder({ order_id: "123" })`。
 
-<ParamField body="searchable_tools" type="list[str | BaseTool]">
-    要通过 provider tool search 延后的工具，可以按名称或实例指定。被延后的工具会在搜索结果显现前对模型隐藏。构造时设置 `extras={"defer_loading": True}` 的工具无论如何都会被延后；如果省略 `searchable_tools`，则只延后这些预标记工具。
-</ParamField>
+<Warning>
+    interpreter 调用会绕过针对单个工具的人工审批。只应暴露 interpreter 代码无需审批即可运行的工具。
+</Warning>
 
 </Accordion>
 
-<Accordion title="Full example">
+<Accordion title="Choose searchable tools at runtime">
 
-这个 middleware 会把 `searchable_tools` 中的工具都加入延后与搜索流程。工具也可以在构造时通过 `extras={"defer_loading": True}` 自己进入延后模式。
+传入一个 `searchable_tools(state, runtime)` 可调用对象，为每个请求定义目录。它的返回值会替换根据延后标记构建的目录。在此示例中，一个 context 设置控制第一个示例中的 `lookup_order` 工具是被延后还是预先可见。
 
 ```python
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
 from langchain.agents import create_agent
-from langchain.agents.middleware import ProviderToolSearchMiddleware
-from langchain.tools import tool
+from langchain.agents.middleware import ToolSearchMiddleware
+from langchain.tools import BaseTool
+from langgraph.runtime import Runtime
 
 
-# Marked `defer_loading` at construction, so it's deferred on its own —
-# no need to list it in `searchable_tools`.
-@tool(extras={"defer_loading": True})
-def send_email(to: str) -> str:
-    """Send an email."""
-    return "sent"
+@dataclass
+class Context:
+    defer_order_lookup: bool
+
+
+def order_catalog(_state: Mapping[str, Any], runtime: Runtime[Context]) -> list[BaseTool]:
+    return [lookup_order] if runtime.context.defer_order_lookup else []
 
 
 agent = create_agent(
-    model="anthropic:claude-opus-4-8",
-    tools=[send_email],
-    middleware=[ProviderToolSearchMiddleware()],
+    model="openai:gpt-6.1-sol",
+    tools=[lookup_order],
+    middleware=[ToolSearchMiddleware(searchable_tools=order_catalog)],
+    context_schema=Context,
+)
+
+agent.invoke(
+    {"messages": [{"role": "user", "content": "What is the status of order 123?"}]},
+    context=Context(defer_order_lookup=True),
 )
 ```
+
+如果该可调用对象是异步的，请使用异步 agent API，例如 `ainvoke`。延后工具并不会限制访问。要约束谁可以运行工具，请使用 [tool-call hook](/oss/langchain/middleware/custom#wrap-style-hooks)。
 
 </Accordion>
 :::

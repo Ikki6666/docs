@@ -23,7 +23,7 @@ Interrupts 的工作方式是在图节点的任意位置调用 `interrupt()` 函
 :::python
 - **Checkpointing 会记录你的位置：** checkpointer 会写入精确的图状态，因此即使处于错误状态，你之后也能恢复。
 - **`thread_id` 是你的指针：** 设置 `config={"configurable": {"thread_id": ...}}`，告诉 checkpointer 要加载哪个状态。
-- **Interrupt payload 通过 `stream.interrupts` 呈现：** 使用[事件流式传输](/oss/langgraph/event-streaming)（`graph.stream_events(..., version="v3")`）时，传给 `interrupt()` 的值会出现在 `stream.interrupts` 上；当运行因等待输入而暂停时，`stream.interrupted` 为 `True`。
+- **Interrupt payload 通过 `chunk["interrupts"]` 呈现：** 使用 `version="v2"` 进行流式传输时，传给 `interrupt()` 的值会出现在 `values` 流片段的 `interrupts` 字段中，让你知道图在等待什么。
 :::
 :::js
 - **Checkpointing 会记录你的位置：** checkpointer 会写入精确的图状态，因此即使处于错误状态，你之后也能恢复。
@@ -76,7 +76,7 @@ async function approvalNode(state: State) {
 1. **图执行被挂起**，位置正是调用 @[`interrupt`] 的地方
 2. **状态被保存**，使用 checkpointer 以便之后恢复执行。生产环境中应使用持久化 checkpointer（例如由数据库支持）
 :::python
-3. **值被返回**给调用方：使用[事件流式传输](/oss/langgraph/event-streaming)（`graph.stream_events(..., version="v3")`）时出现在 `stream.interrupts` 上，使用默认 `invoke()` API 时出现在 `__interrupt__` 下；它可以是任意可 JSON 序列化的值（字符串、对象、数组等）
+3. **值被返回**给调用方：使用 `version="v2"` 时出现在 `result.interrupts` 上（使用默认的 v1 invoke API 时出现在 `__interrupt__` 下）。它可以是任意可 JSON 序列化的值（字符串、对象、数组等）
 :::
 :::js
 3. **值被返回**给调用方并出现在 `__interrupt__` 下；它可以是任意可 JSON 序列化的值（字符串、对象、数组等）
@@ -108,7 +108,7 @@ interrupt 暂停执行后，你可以传入包含 resume 值的 `Command` 再次
 
 <Warning>
 
-`Command(resume=...)` 是**唯一**被设计为 `invoke()`/`stream()`/`stream_events()` 输入的 `Command` 用法。其他 `Command` 参数（`update`、`goto`、`graph`）用于[从节点函数返回](/oss/langgraph/graph-api#command)。不要传入 `Command(update=...)` 来继续多轮对话，而应传入普通输入字典。
+`Command(resume=...)` 是**唯一**被设计为 `invoke()`/`stream()` 输入的 `Command` 用法。其他 `Command` 参数（`update`、`goto`、`graph`）用于[从节点函数返回](/oss/langgraph/graph-api#command)。不要传入 `Command(update=...)` 来继续多轮对话。请改为传入普通输入字典。
 
 </Warning>
 
@@ -142,7 +142,7 @@ await graph.invoke(new Command({ resume: true }), config);
 
 <Warning>
 
-`new Command({ resume: ... })` 是**唯一**被设计为 `invoke()`/`stream()`/`stream_events()` 输入的 `Command` 用法。其他 `Command` 参数（`update`、`goto`、`graph`）用于[从节点函数返回](/oss/langgraph/graph-api#command)。不要传入 `new Command({ update: ... })` 来继续多轮对话，而应传入普通输入对象。
+`new Command({ resume: ... })` 是**唯一**被设计为 `invoke()`/`stream()` 输入的 `Command` 用法。其他 `Command` 参数（`update`、`goto`、`graph`）用于[从节点函数返回](/oss/langgraph/graph-api#command)。不要传入 `new Command({ update: ... })` 来继续多轮对话。请改为传入普通输入对象。
 
 </Warning>
 
@@ -284,15 +284,11 @@ interrupt 带来的核心能力是暂停执行并等待外部输入。它适用�
 
 ### 使用人机协同（HITL）interrupt 进行流式传输
 
-构建带人机协同工作流的交互式智能体时，你可以使用[事件流式传输](/oss/langgraph/event-streaming)，在处理 interrupt 的同时消费消息片段和状态快照。
-
-在循环中使用 `graph.stream_events(..., version="v3")` 返回的类型化投影，直到运行结束：
-- 通过 `stream.messages` 逐 token 流式获取 AI 响应
-- 通过 `stream.values` 观察每一步的状态快照
-- 通过 `stream.interrupted` 检测 interrupt，并从 `stream.interrupts` 读取其 payload
-- 再次调用 `stream_events` 并传入 `Command(resume=...)` 来恢复执行，重复此过程直到 `stream.interrupted` 为 false
+构建带人机协同工作流的交互式智能体时，你可以流式获取消息片段以提供实时反馈，并在同一个循环中处理 interrupt。流式运行直到暂停，询问用户，然后使用 resume `Command` 再次流式运行。重复此过程，直到某次运行完成且不再触发 interrupt。
 
 :::python
+使用 `"messages"` 和 `"values"` 流模式；如果图包含子图，请设置 `subgraphs=True`：
+
 <LanggraphInterruptsHitlStreamPy />
 
 - **`stream.messages`**：以 content block 形式呈现 chat model 输出；遍历每个 `message.text` 获取 token 增量。对于嵌套子图，从 `stream.subgraphs[*].messages` 读取消息片段。
@@ -302,6 +298,8 @@ interrupt 带来的核心能力是暂停执行并等待外部输入。它适用�
 :::
 
 :::js
+使用 `"messages"` 和 `"updates"` 流模式；如果图包含子图，请设置 `subgraphs: true`：
+
 <LanggraphInterruptsHitlStreamJs />
 
 - **`stream.messages`**：以 content block 形式呈现 chat model 输出；遍历 `message.text` 获取 token 增量。对于嵌套子图，从 `stream.subgraphs[*].messages` 读取消息片段。

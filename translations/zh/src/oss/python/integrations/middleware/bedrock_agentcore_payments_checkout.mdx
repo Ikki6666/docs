@@ -4,7 +4,7 @@ description: "使用 LangChain Python 集成 Amazon Bedrock AgentCore Payments �
 ---
 
 <Note>
-`AgentCorePaymentsCheckoutMiddleware` 和 `AgentCorePaymentsCheckoutBackend` 处于 beta 阶段，需要 `langchain-aws[payments]>=1.10.2`。它们的 API 可能会在不另行通知的情况下发生变化。
+`AgentCorePaymentsCheckoutMiddleware` 和 `AgentCorePaymentsCheckoutBackend` 处于 beta 阶段，需要 `langchain-aws[payments]>=1.10.3`。它们的 API 可能会在不另行通知的情况下发生变化。
 </Note>
 
 `AgentCorePaymentsCheckoutMiddleware` 可让 LangChain agent 收取卡支付。[`AgentCorePaymentsMiddleware`](/oss/integrations/middleware/bedrock_agentcore_payments) 让 agent 为付费 API 付款；这个 middleware 则让它销售。它将购物车转换为 AgentCore Payments payment intent，并在买方于浏览器中批准并付款时暂停 agent。然后，你的后端使用 `AgentCorePaymentsCheckoutBackend` 通过 Stripe payment connector 授权支付，agent 会报告结果。
@@ -13,20 +13,20 @@ AgentCore Payments 结账 middleware 适用于以下场景：
 - 在对话内完成购买、下单和预订的购物、订购和预订 agent
 - 让价格不经过模型：模型发送 SKU 和数量，你的代码设置每个金额
 - 让卡数据和支付凭证远离 agent：买方在 Stripe 自己的支付表单中付款
-- 让支付权限远离 agent：它的工具只能创建、读取和取消支付
+- 让支付权限远离 agent 的工具：这些工具只能创建、读取和取消支付
 - 现在授权支付并在稍后捕获，例如在订单发货时
 
 **前提条件：**
 - 拥有可访问 Amazon Bedrock AgentCore 的 AWS 账户
 - 已配置的 **PaymentManager**，其中包含类型为 `Stripe` 的 **PaymentConnector**。结账仅支持 Stripe payment connector。该 connector 的凭证提供方需要你的 Stripe publishable key，结账页面会用该 key 初始化 Stripe.js
 - 一个显示 AgentCore 买方批准 widget 和 Stripe Payment Element 的结账页面
-- 一个 [checkpointer](/oss/langgraph/checkpointers#checkpointer-libraries)，因为结账工具会通过 [interrupt](/oss/langgraph/interrupts) 暂停 agent
+- 一个 [checkpointer](/oss/langgraph/checkpointers#checkpointer-libraries)，因为结账会通过 [interrupt](/oss/langgraph/interrupts) 暂停 agent
 - Python 3.11 或更高版本
 
 **安装：**
 
 ```bash
-pip install -U "langchain-aws[payments]>=1.10.2"
+pip install -U "langchain-aws[payments]>=1.10.3"
 ```
 
 **API 参考：** @[`AgentCorePaymentsCheckoutMiddleware`]
@@ -99,7 +99,22 @@ if interrupts and interrupts[0].value.get("type") == CHECKOUT_INTERRUPT_TYPE:
     print(checkout_request["payment_intent_id"], checkout_request["total_amount"])
 ```
 
-该 config 标识一个买方：使用 IAM 身份验证时由 `user_id` 标识，使用 bearer token 身份验证时由 token 标识。要服务多个买方，请为每个买方分别创建 config、middleware、backend 和 agent。
+该 config 标识买方：使用 IAM 身份验证时由 `user_id` 标识，使用 bearer token 身份验证时由 token 标识。使用 IAM 身份验证时，一个 agent 可以服务多个买方：请设置 `user_id_resolver` 而不是 `user_id`。它会接收你传给 `agent.invoke` 的 `context`，并返回该次运行的 `user_id`：
+
+```python
+config = AgentCorePaymentsCheckoutConfig(
+    ...,
+    user_id_resolver=lambda context: context["user_id"],  # instead of user_id
+)
+
+result = agent.invoke(
+    {"messages": [{"role": "user", "content": "I would like one T-shirt, please."}]},
+    thread,
+    context={"user_id": "buyer-123"},
+)
+```
+
+请为同一 thread 的每次运行返回相同的 `user_id`：只有该 `user_id` 可以读取该 thread 的 payment intent。请将它作为 `user_id` 传给每个 `AgentCorePaymentsCheckoutBackend` 方法，并在恢复 agent 时传入相同的 `context`：恢复后运行的工具会再次调用 `user_id_resolver`。使用 bearer token 身份验证时，token 会标识买方，因此请为每个买方分别创建 config、middleware、backend 和 agent。
 
 要恢复 agent，请参阅[从你的后端完成结账](#complete-the-checkout-from-your-backend)。
 
@@ -127,7 +142,7 @@ sequenceDiagram
     Backend->>Browser: Stripe payment data
     Note over Browser: 7. Buyer pays with Stripe
     Backend->>AgentCore: 8. authorize_payment_intent()
-    Backend->>Agent: 9. Resume ("completed")
+    Backend->>Agent: 9. Resume ("completed", payment intent ID)
     Middleware->>AgentCore: 10. Read payment intent
     Middleware-->>Agent: outcome, status, amounts
 ```
@@ -135,18 +150,18 @@ sequenceDiagram
 当模型使用 SKU 和数量调用 `create_checkout` 时：
 1. middleware 使用你的 `price_resolver` 为购物车定价
 2. middleware 为总额创建 payment intent
-3. 该工具通过一个携带 payment intent ID 和购物车摘要的 interrupt 暂停 agent
-4. 你的后端使用 middleware 的 `create_buyer_approval_url` 从 AgentCore 获取买方批准 URL
+3. middleware 会在 agent state 中记录结账，然后通过一个携带 payment intent ID 和购物车摘要的 interrupt 暂停 agent
+4. 你的后端使用 `AgentCorePaymentsCheckoutBackend` 创建买方批准 URL
 5. 买方在结账页面上的 AgentCore widget 中批准订单
 6. 你的后端使用 `AgentCorePaymentsCheckoutBackend` 启动支付
 7. 买方在 Stripe Payment Element 中付款
 8. 你的后端授权支付，AgentCore 会与 Stripe 验证该支付
 9. 你的后端恢复 agent
-10. 该工具读取 payment intent，并将结果返回给模型
+10. middleware 读取 payment intent，并将结果作为 `create_checkout` 结果返回给模型
 
 ## 从你的后端完成结账 {#complete-the-checkout-from-your-backend}
 
-买方批准 URL 和 Stripe 的支付数据都是凭证，因此你的后端通过 agent 无法调用的方法获取它们。启动、授权和捕获支付的操作位于 `AgentCorePaymentsCheckoutBackend` 上：
+买方批准 URL 和 Stripe 的支付数据都是凭证，因此你的后端通过 agent 无法调用的方法获取它们。创建批准 URL，以及启动、授权和捕获支付的操作位于 `AgentCorePaymentsCheckoutBackend` 上：
 
 ```python
 import logging
@@ -156,7 +171,7 @@ from langgraph.types import Command
 
 def get_approval_url(payment_intent_id: str) -> str:
     """Step 4: the checkout page mounts this URL with the buyer approval SDK."""
-    approval = checkout.create_buyer_approval_url(
+    approval = backend.create_buyer_approval_url(
         payment_intent_id,
         parent_origin="https://shop.example.com",  # must match the checkout page's origin exactly
     )
@@ -183,9 +198,17 @@ def finish_checkout(thread_id: str, payment_intent_id: str, status: str) -> dict
     )
 ```
 
+使用 `user_id_resolver` 时，请将买方的 `user_id` 传给上述每个 backend 调用，并将相同的 `context` 传给 `agent.invoke`。interrupt 不包含 `user_id`，因此请在 agent 暂停时将其与 thread ID 一起存储。
+
+middleware 自带的 `create_buyer_approval_url` 在 `langchain-aws` 1.10.2 中使用，目前仍然可用，但已弃用：请改用 backend 创建批准 URL，这样 agent 的角色就不需要该权限。
+
 除非买方已批准 payment intent，否则 `initiate_payment_intent` 会从 `langchain_aws.middleware` 抛出 `BuyerApprovalNotConfirmedError`，它是 `bedrock_agentcore.payments` 中 `PaymentError` 的子类，并且不会启动支付。批准有效期为 15 分钟：请在此期间调用 `initiate_payment_intent`，并在买方付款后尽快授权。批准失效后，`initiate_payment_intent` 会抛出 `BuyerApprovalNotConfirmedError` 或 `code` 为 `ConflictException` 的 `PaymentError`。使用 `"expired"` 恢复并开始新的结账。
 
-为 agent 分配一个只能创建、读取和取消 payment intent，以及创建买方批准 URL 的 IAM 角色。为 `AgentCorePaymentsCheckoutBackend` 分配一个可读取、启动、授权和捕获 payment intent 的独立角色：它在启动或捕获支付前会读取 payment intent。这两个类都接受 `boto3_session` 来实现这一点。使用 bearer token 身份验证时，请为 `AgentCorePaymentsCheckoutBackend` 传入它自己的 `bearer_token` 或 `token_provider`：仅提供 `boto3_session` 并不能替代 config 中的 token。AgentCore 会从 token 中读取买方，因此后端的 token 必须标识同一个买方。如果后端没有自己的凭证，它会记录一条警告。
+为 agent 分配一个只能创建、读取和取消 payment intent 的 IAM 角色。为 `AgentCorePaymentsCheckoutBackend` 分配一个可创建买方批准 URL，以及读取、启动、授权和捕获 payment intent 的独立角色：它在启动或捕获支付前会读取 payment intent。不要让 agent 的角色创建买方批准 URL：任何能创建批准 URL 的人都能在未经买方同意的情况下批准 payment intent。这两个类都接受 `boto3_session` 来实现这一点。有关这些角色，请参阅 [AgentCore payments 的 IAM 角色](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/payments-iam-roles.html)。如果后端没有自己的凭证，它会记录一条警告。
+
+<Warning>
+仅当 payment manager 使用 `AWS_IAM` authorizer 时，这些独立角色才能让 agent 不掌握支付权限。使用 `CUSTOM_JWT` 时，AgentCore 会使用 bearer token 而不是 IAM policy 授权每次调用，因此该 payment manager 的任何有效 token（包括 agent 的 token）都能调用所有操作。使用 bearer token 身份验证时，请为 `AgentCorePaymentsCheckoutBackend` 传入它自己的 `bearer_token` 或 `token_provider`，因为仅提供 `boto3_session` 并不能替代 config 中的 token。独立的 token 不会赋予 backend 独立的权限：AgentCore 会从 token 中读取买方，因此 backend 的 token 必须标识同一个买方。
+</Warning>
 
 <Warning>
 不要记录或存储买方批准 URL 或 Stripe 的支付数据，也不要将它们添加到 agent state 或 messages。
@@ -225,7 +248,7 @@ if (approval.status !== "CONFIRMED") {
 通过 HTTPS 提供该页面；`http://localhost` 可用于本地开发。其 Content-Security-Policy 必须允许 `frame-src https://bedrock-agentcore.<region>.amazonaws.com`，以及 Stripe.js 所需的来源。如果 `captureBuyerApproval` 抛出异常，请使用 `"failed"` 恢复。
 
 只有在 `stripe.confirmPayment` 成功后，才能使用 `"completed"` 授权并恢复。否则请使用 `"cancelled"`、`"rejected"`、`"expired"` 或 `"failed"` 恢复。其他任何值都会被视为 `not_completed`。该工具会将状态视为提示，并读取 payment intent：
-- **`"completed"`**：工具会按 AgentCore 记录的内容报告支付。如果 AgentCore 尚未记录它（例如授权失败，或买方付款后浏览器关闭），payment intent 仍会显示 `INITIATED`，结果为 `unknown`。如果显示买方未付款，结果为 `failed`，并且如果 payment intent 仍处于打开状态，工具会取消它。
+- **`"completed"`**：工具会按 AgentCore 记录的内容报告支付。如果 AgentCore 尚未记录它（例如授权失败），payment intent 仍会显示 `INITIATED`，结果为 `unknown`。如果显示买方未付款，结果为 `failed`，并且如果 payment intent 仍处于打开状态，工具会取消它。
 - **其他任何状态**：如果 payment intent 仍处于打开状态，工具会取消它，因此买方之后无法支付。如果支付已被记录，结果为 `completed`。如果 AgentCore 拒绝取消，说明买方已经付款或正在付款：结果为 `unknown`。
 
 `create_checkout` 会向模型返回以下结果之一：
@@ -237,13 +260,23 @@ if (approval.status !== "CONFIRMED") {
 | `failed` | 支付失败，或 AgentCore 拒绝创建 payment intent（错误在你的日志中） |
 | `unknown` | AgentCore 尚未记录支付、无法读取或取消 payment intent，或它处于意外状态，因此买方可能已被扣款。请参阅[对账未完成的结账](#reconcile-unfinished-checkouts) |
 
-空购物车、定价错误，或在一条消息中多次调用 `create_checkout`，都只会返回 `error`。在结账已付款后，直到你使用新输入（例如买方的下一条消息）调用 agent 之前，另一个 `create_checkout` 调用也会如此。恢复 agent 不算新输入。不会创建 payment intent。
+空购物车、定价错误、`user_id_resolver` 执行失败，或在一条消息中 `create_checkout` 调用不是唯一的工具调用，都只会返回 `error`。在结账已付款后，直到你使用新输入（例如买方的下一条消息）调用 agent 之前，另一个 `create_checkout` 调用也会如此。恢复 agent 不算新输入。不会创建 payment intent。
 
-LangGraph 会在恢复时[从头再次运行工具](/oss/langgraph/interrupts#side-effects-called-before-interrupt-must-be-idempotent)，但结账不会重新为购物车定价，也不会创建第二个 payment intent。当结账处于暂停状态时，只能向 thread 发送 `Command(resume=...)`：新消息会让 payment intent 保持打开且可支付。请在 resume 值中包含打开该结账页面时使用的 `payment_intent_id`，与 `finish_checkout` 的做法一致：从页面发送它，而不是查找哪个结账处于暂停状态。如果它指定的 payment intent 与暂停的 payment intent 不同，工具不会应用任何状态：结果为 `unknown`，并且 `create_checkout` 会在开始另一次结账前重新读取暂停的 payment intent。如果状态为 `"completed"`，`create_checkout` 还会拒绝另一次结账，直到你使用新输入调用 agent。
+结账只会为购物车定价并创建一次 payment intent，并在 agent 暂停前将该结账记录在 agent 的 state 中。如果结账处于暂停状态时你使用新消息调用 agent，模型不会运行：agent 会在同一个结账上以相同的 interrupt 再次暂停。使用该结账的结果恢复它，然后 agent 会回答新消息。若要放弃该结账，请使用 `"cancelled"` 及其 `payment_intent_id` 恢复。
+
+请将结账 middleware 列在可能提前结束运行或抛出错误的 middleware（例如 `ModelCallLimitMiddleware`）之前。如果结账仍在等待时运行结束，agent 会在运行结束前暂停，模型会在下一次运行中看到结果。
+
+结账记录在 thread 的 state 中。如果带有此 middleware 的 agent 作为子代理运行（例如从另一个 agent 的工具中调用），请使用 `checkpointer=True` 编译它，以便它在多次调用之间保留结账。有关详细信息，请参阅[按 thread 的子图持久化](/oss/langgraph/use-subgraphs#per-thread)。从某次结账之前的 thread 创建的分支（例如为了编辑较早的消息）没有该结账的记录，因此模型可以开始另一次结账，而较早的 payment intent 不会被取消。
+
+resume 值必须包含打开该结账页面时使用的 `payment_intent_id`，与 `finish_checkout` 的做法一致：从页面发送它，而不是查找哪个结账处于暂停状态。
+- **不同的 `payment_intent_id`**：工具会忽略结果，记录一条警告，agent 会在暂停的结账上再次暂停。该结账自身的结果在到达时仍然适用。
+- **没有 `payment_intent_id`**：工具不会应用任何状态，并记录一条警告。结果为 `unknown`，并且 `create_checkout` 会在开始另一次结账前重新读取暂停的 payment intent。如果状态为 `"completed"`，`create_checkout` 还会拒绝另一次结账，直到你使用新输入调用 agent，并且在 payment intent 仍显示 `INITIATED` 时不会取消它，因为买方可能已经付款。
+
+如果你从 `langchain-aws` 1.10.2 升级时有结账处于暂停状态，请在 thread 收到新输入前恢复它。第一次恢复会在同一个结账上再次暂停：请使用相同的值再次恢复。
 
 ## 对账未完成的结账 {#reconcile-unfinished-checkouts}
 
-买方可能已经付款，但结账未完成，例如浏览器在 `finish_checkout` 运行前关闭，或授权失败。此时 payment intent 仍会显示 `INITIATED`，agent 会保持暂停，或者 `create_checkout` 会报告 `unknown`。AgentCore Payments 没有可列出 payment intent 的 API，因此请在 agent 暂停时存储每个 `payment_intent_id` 及其 thread ID。
+买方可能已经付款，但结账未完成，例如浏览器在 `finish_checkout` 运行前关闭，或授权失败。此时 payment intent 仍会显示 `INITIATED`，agent 会保持暂停，或者 `create_checkout` 会报告 `unknown`。AgentCore Payments 没有可列出 payment intent 的 API，因此请在 agent 暂停时存储每个 `payment_intent_id` 及其 thread ID。使用 `user_id_resolver` 时，还要存储买方的 `user_id` 并将其传给 backend。
 
 对于每个尚未完成的已存储结账，请在买方批准后的 15 分钟内调用 `backend.authorize_payment_intent`，例如通过定期任务执行。它不会再次向买方收费。如果调用成功，并且 agent 仍因该 payment intent 而暂停（interrupt 的 `payment_intent_id`），请使用 `"completed"` 和 payment intent ID 恢复它，与 `finish_checkout` 的做法一致。如果它抛出 `code` 为 `ConflictException` 的 `PaymentError`，说明买方未付款或批准已失效：请在 Stripe 中检查该支付。对于其他错误，请重试。
 
@@ -259,7 +292,7 @@ middleware 会注册以下工具（可供 agent 使用）：
 | 工具 | 描述 |
 |------|-------------|
 | `create_checkout` | 接收 SKU 和数量，然后运行上述结账流程 |
-| `get_payment_intent` | 返回在同一 thread 中完成的结账所对应支付的状态、金额和捕获信息 |
+| `get_payment_intent` | 返回在同一 thread 中开始的结账所对应支付的状态、金额和捕获信息 |
 
 ## 稍后捕获 {#capture-later}
 
@@ -291,7 +324,8 @@ if result["capture"]["status"] == "CAPTURED":
 | `price_resolver` | `Callable` | *required* | 接收 `list[CheckoutItem]` 形式的购物车，并返回 `totalAmount`，以及可选的 `lineItems`、`amountBreakdown` 和其他结账字段（例如 `referenceId`）。金额值是十进制字符串，例如 `"25.00"`。抛出 `ValueError` 可拒绝购物车，例如未知 SKU 或商店不允许的数量；模型设置数量并会看到该消息。必须同步执行 |
 | `merchant_website` | `str \| None` | `None` | 向买方显示的商户网站 |
 | `capture_strategy` | `str \| CaptureStrategy` | `"INSTANT"` | `"INSTANT"` 在授权时捕获。`"FUTURE"` 现在授权；你的后端稍后捕获 |
-| `user_id` | `str \| None` | `None` | 买方 ID。SigV4 身份验证必需；使用 bearer token 时不发送，服务会从 JWT 读取买方。该值对 middleware 和 backend 固定，因此请为每个买方创建一个 |
+| `user_id` | `str \| None` | `None` | 每次运行的买方 ID。除非设置了 `user_id_resolver`，否则 SigV4 身份验证需要它；使用 bearer token 时不发送，服务会从 JWT 读取买方 |
+| `user_id_resolver` | `Callable \| None` | `None` | 接收传给 `agent.invoke` 的 `context`，并返回该次运行的买方 ID，因此一个 agent 可以服务多个买方。与 `user_id` 互斥。必须同步执行，并为 thread 的每次运行返回相同的非空 ID。请将该 ID 作为 `user_id` 传给 backend 的方法。与 `user_id` 一样，使用 bearer token 时不发送 |
 | `region` | `str \| None` | `None` | AWS 区域 |
 | `agent_name` | `str \| None` | `None` | 用于数据平面 header 的 agent 名称 |
 | `bearer_token` | `str \| None` | `None` | 静态 JWT。与 `token_provider` 互斥 |
