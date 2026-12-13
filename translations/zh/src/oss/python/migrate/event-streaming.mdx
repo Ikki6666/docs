@@ -1,0 +1,310 @@
+---
+title: 从事件流式传输迁移到 stream()
+sidebarTitle: 事件流式传输
+description: 用 stream() 和 stream mode 取代 version="v3" 的事件流式传输、stream_events、astream_events，以及 SDK 的 client.threads.stream。
+---
+
+import MigrateEventStreamingValuesPy from '/snippets/code-samples/migrate-event-streaming-values-py.mdx';
+import MigrateEventStreamingMessagesPy from '/snippets/code-samples/migrate-event-streaming-messages-py.mdx';
+import MigrateEventStreamingChatModelPy from '/snippets/code-samples/migrate-event-streaming-chat-model-py.mdx';
+import MigrateEventStreamingInterruptsPy from '/snippets/code-samples/migrate-event-streaming-interrupts-py.mdx';
+import MigrateEventStreamingToolsPy from '/snippets/code-samples/migrate-event-streaming-tools-py.mdx';
+import MigrateEventStreamingSubagentsPy from '/snippets/code-samples/migrate-event-streaming-subagents-py.mdx';
+import MigrateEventStreamingCustomPy from '/snippets/code-samples/migrate-event-streaming-custom-py.mdx';
+
+<Prompt
+    description="使用 stream mode 将代码从事件流式传输迁移到 stream()。"
+    icon="arrow-right"
+    actions={["copy"]}
+>
+将本代码库从事件流式传输（使用 `version="v3"` 的 `stream_events()` 和 `astream_events()`）迁移到使用 stream mode 和 `version="v2"` 的 `stream()` 与 `astream()`（`tools` stream mode 要求 `langgraph>=1.2.25`）。
+
+获取并阅读完整指南 https://docs.langchain.com/oss/python/migrate/event-streaming.md，并将其作为唯一事实来源。
+
+主要变更：
+
+1. `stream.values` 和 `stream.output`：改用 `stream(inputs, stream_mode="values", version="v2")`。每个 part 的 `data` 是完整状态，最后一个 part 是最终状态。
+2. `stream.messages` 和 `message.text`：使用 `stream_mode="messages"`，然后执行 `token, metadata = part["data"]`。只保留 `AIMessageChunk` token，因为该模式也会产出每个 tool 的 `ToolMessage`。读取 `token.text`。对于 `message.reasoning`，读取 `token.content_blocks` 中的 `reasoning` 块。对于 `message.tool_calls`，读取 `token.tool_call_chunks`。对于 `message.usage`，读取 `token.usage_metadata`。
+3. chat model 的 `stream_events(messages, version="v3")`、`.text` 和 `.output`：改用 `model.stream(messages)`。读取 `chunk.text`，并将各个 chunk 相加得到完整消息。
+4. `stream.output`、`stream.interrupted` 和 `stream.interrupts`：`invoke(inputs, config, version="v2")` 返回带有 `.value` 和 `.interrupts` 的 `GraphOutput`。在同一 thread 上使用 `Command(resume=...)` 恢复。流式输出 `values` 时，待处理的 interrupt 位于 `part["interrupts"]` 中。
+5. `stream.tool_calls` 和 `stream.interleave("messages", "tool_calls")`：使用 `stream_mode=["messages", "tools"]`，在同一个循环中根据 `part["type"]` 分支。`tools` part 会携带 `tool-started`（`tool_name`、`input`）、`tool-output-delta`（`delta`）、`tool-finished`（`output`）和 `tool-error`（`message`）事件，每个事件都带有 `tool_call_id`。
+6. `stream.subagents` 和 `stream.subgraphs`：添加 `subgraphs=True`。subagent 的 part 在 `part["ns"]` 中带有 `tools:` 段。其 `messages` metadata 在 `lc_agent_name` 中保存 subagent 名称；对于 Deep Agents，还在 `lc_subagent_tool_call_id` 中保存 `task` tool call 的 ID。
+7. Stream transformer（`transformers=`、`AgentMiddleware.transformers`、`StreamTransformer`、`StreamChannel`）和 `stream.extensions`：在产生数据的 tool、node 或 middleware hook 中使用 `get_stream_writer()` 写入数据，并使用 `stream_mode="custom"` 读取。
+8. 遍历 run 对象以获取 protocol event：传入 stream mode 列表。每个 part 都包含 `type`、`ns` 和 `data`。
+9. `astream_events(..., version="v3")`：改用带 `async for` 的 `astream(..., version="v2")`。
+10. SDK 的 `client.threads.stream(...)`：改用 `client.runs.stream(thread_id, assistant_id, input=..., stream_mode=[...])`。消息使用 `"messages-tuple"`，并跳过其中的 `tool` 消息；state 和 interrupt 使用 `"values"`（interrupt 对应 `__interrupt__` 键）；subgraph 使用 `stream_subgraphs=True`；回答 interrupt 使用 `command={"resume": ...}`。deployment 的 `tools` 事件为 `on_tool_start`、`on_tool_event`、`on_tool_end` 和 `on_tool_error`，每个事件都带有 `toolCallId` 和 `name`。使用 `client.runs.join_stream(thread_id, run_id)` 重新加入 run。使用 `client.threads.join_stream(thread_id)` 跟踪 thread 上的每个 run。
+
+在代码库中搜索 `stream_events(`、`astream_events(`、`version="v3"`、`.interleave(`、`.subagents`、`.subgraphs`、`.tool_calls`、`.extensions`、`StreamTransformer`、`StreamChannel`、`transformers=` 和 `threads.stream(`，并应用相应变更。标记依赖 `PIIMiddleware` 对流式输出进行脱敏的代码，以及任何其他无法自动迁移的内容。
+</Prompt>
+
+事件流式传输（即使用 `version="v3"` 的 `stream_events()` 和 `astream_events()`）已弃用，未来的版本会将其移除。这包括它返回的 run 对象（其中包含 `stream.values`、`stream.messages`、`stream.tool_calls`、`stream.subagents`、`stream.interleave()` 和 `stream.output` 等投影）以及 stream transformer。使用 stream mode 调用 `stream()` 和 `astream()` 的代码，或调用 chat model 的 `stream()` 的代码，在事件流式传输被移除后仍可继续工作。这些 API 还会获得流式修复和新的 stream mode，例如用于[工具进度](#stream-tool-calls)的 `tools`。本指南将每个事件流式传输 API 映射到它在 LangGraph graph、LangChain agent 和 Deep Agents 中的替代方案。关于 stream mode 的工作方式，请参阅[流式输出](/oss/langgraph/streaming)。迁移期间要查看已弃用 API 的完整参考，请参阅[另请参阅](#see-also)下列出的事件流式传输页面。
+
+## 从 `stream()` 读取 part
+
+使用 `version="v2"` 时，`stream()` 会为每个事件产出一个 part。每个 part 都是一个 dict，包含 `type`（stream mode）、`ns`（命名空间，根 graph 中为空）和 `data`。事件流式传输会为每种数据提供各自的投影。使用 `stream()` 时，请请求所需的 stream mode，并在同一个循环中根据 `part["type"]` 分支处理。完整格式请参阅[流输出格式](/oss/langgraph/streaming#stream-output-format-v2)。
+
+本页示例假设你已有一个使用 @[`create_agent`] 或 @[`create_deep_agent`] 构建的 `agent`、一个 chat `model`、一个带 checkpointer 的已编译 `graph`，以及类似 `{"messages": [{"role": "user", "content": "..."}]}` 的 `inputs`。
+
+| 事件流式传输 | `stream()` |
+| --- | --- |
+| `stream.values` | `stream_mode="values"` |
+| `stream.output` | 最后一个 `values` part，或 `invoke(..., version="v2")` 返回的 `.value` |
+| `stream.messages`、`message.text` | `stream_mode="messages"`、`token.text` |
+| chat model 的 `stream_events(..., version="v3")` | `model.stream()` |
+| `stream.interrupted`、`stream.interrupts` | `invoke(..., version="v2")` 返回的 `.interrupts`，或 `values` part 上的 `part["interrupts"]` |
+| `stream.tool_calls`、`stream.interleave(...)` | `stream_mode=["messages", "tools"]` |
+| `stream.subagents`、`stream.subgraphs` | `subgraphs=True` 和 `part["ns"]` |
+| `transformers=`、`stream.extensions` | `get_stream_writer()` 和 `stream_mode="custom"` |
+| 遍历 run 对象 | stream mode 列表 |
+| `astream_events(..., version="v3")` | `astream(..., version="v2")` |
+| SDK 的 `client.threads.stream` | `client.runs.stream` |
+
+## 流式输出状态
+
+之前：
+
+```python
+stream = agent.stream_events(inputs, version="v3")
+for snapshot in stream.values:
+    print(snapshot["messages"][-1].text)
+final_state = stream.output
+```
+
+之后：
+
+<MigrateEventStreamingValuesPy />
+
+每个 `values` part 都包含一步执行后的完整状态，因此最后一个 part 就是最终状态。如果只需要最终状态，请调用 `invoke(inputs, version="v2")` 并读取 `.value`。
+
+## 流式输出消息
+
+之前：
+
+```python
+stream = agent.stream_events(inputs, version="v3")
+for message in stream.messages:
+    for delta in message.text:
+        print(delta, end="", flush=True)
+```
+
+之后：
+
+<MigrateEventStreamingMessagesPy />
+
+`messages` stream mode 会为每次模型调用的每个 chunk 产出一个 `(token, metadata)` 对。它还会产出每个 tool 返回的 `ToolMessage`，而 `stream.messages` 不包含这些内容，因此示例只保留 `AIMessageChunk` token。同一次模型调用的 chunk 共享一个 `id`，最后一个 chunk 会带有 `chunk_position="last"`。
+
+message stream 的其他部分对应每个 token 上的字段：
+
+- **`message.reasoning`**：`token.content_blocks` 中的 `reasoning` 块。请参阅[标准内容块](/oss/langchain/messages#standard-content-blocks)。
+- **`message.tool_calls`**：`token.tool_call_chunks`。
+- **`message.usage`**：`token.usage_metadata`。
+- **`message.output`**：一次调用的各个 chunk 之和（`full = token if full is None else full + token`），或者 `values` 或 `updates` stream mode 中的完整消息。
+
+`metadata["langgraph_node"]` 表示发起模型调用的 node。更多信息请参阅 [LLM token](/oss/langgraph/streaming#llm-tokens)。
+
+## 从 chat model 流式输出
+
+之前：
+
+```python
+stream = model.stream_events(messages, version="v3")
+for delta in stream.text:
+    print(delta, end="", flush=True)
+message = stream.output
+```
+
+之后：
+
+<MigrateEventStreamingChatModelPy />
+
+将各个 chunk 相加，会合并成一个包含完整文本、tool call 和 usage 的 `AIMessageChunk`，以替代 `stream.output`。reasoning 可从 `chunk.content_blocks` 中的 `reasoning` 块读取。更多信息请参阅 [Stream](/oss/langchain/models#stream)。
+
+## 处理 interrupt 和输出
+
+之前：
+
+```python
+from langgraph.types import Command
+
+config = {"configurable": {"thread_id": "1"}}
+
+stream = graph.stream_events(inputs, config, version="v3")
+for message in stream.messages:
+    print(message.text)
+
+if stream.interrupted:
+    print(stream.interrupts)
+    stream = graph.stream_events(
+        Command(resume={"decisions": [{"type": "approve"}]}),
+        config,
+        version="v3",
+    )
+
+final_state = stream.output
+```
+
+之后：
+
+<MigrateEventStreamingInterruptsPy />
+
+使用 `version="v2"` 时，`invoke()` 会返回一个 @[`GraphOutput`]。`.value` 是 state，用于替代 `stream.output`；`.interrupts` 保存待处理的 interrupt，用于替代 `stream.interrupts`。`.interrupts` 为空表示 run 未被中断。要在 run 执行期间流式输出，请使用 `stream_mode="values"`：graph 暂停时对应的 part 会在 `part["interrupts"]` 中列出待处理的 interrupt。与之前一样，在同一 thread 上使用 `Command(resume=...)` 恢复。更多信息请参阅 [Interrupts](/oss/langgraph/interrupts)。
+
+## 流式输出 tool call
+
+之前：
+
+```python
+stream = agent.stream_events(inputs, version="v3")
+for name, item in stream.interleave("messages", "tool_calls"):
+    if name == "messages":
+        print(item.text)
+    elif name == "tool_calls":
+        print(f"{item.tool_name}({item.input})")
+```
+
+之后：
+
+<MigrateEventStreamingToolsPy />
+
+<Note>
+`tools` stream mode 要求 `langgraph>=1.2.25`。
+</Note>
+
+在一次调用中请求多个 stream mode 来替代 `stream.interleave()`，并根据 `part["type"]` 分支处理。在异步代码中，对 `astream()` 使用一个 `async for` 循环，即可替代通过 `asyncio.gather` 运行的多个消费者。每个 `tools` part 都会为一个 tool call 携带一个事件：
+
+| `stream.tool_calls` | `tools` 事件 |
+| --- | --- |
+| `call.tool_call_id` | 每个事件上的 `tool_call_id` |
+| `call.tool_name`、`call.input` | `tool-started` 上的 `tool_name` 和 `input` |
+| `call.output_deltas` | 每个 `tool-output-delta` 上的 `delta` |
+| `call.output` | `tool-finished` 上的 `output`，即 agent 中的 `ToolMessage` |
+| `call.error` | `tool-error` 上的 `message` |
+
+Tool 仍可通过其 @[`ToolRuntime`] 上的 `runtime.emit_output_delta(...)` 发送部分输出。
+
+## 流式输出 subagent 和 subgraph
+
+之前：
+
+```python
+stream = agent.stream_events(
+    {"messages": [{"role": "user", "content": "Write me a haiku about the sea"}]},
+    version="v3",
+)
+for subagent in stream.subagents:
+    print(subagent.name, subagent.cause)
+    for message in subagent.messages:
+        print(message.text)
+```
+
+之后，使用 Deep Agents subagent：
+
+<MigrateEventStreamingSubagentsPy />
+
+设置 `subgraphs=True` 后，来自 subagent 或 subgraph 的 part 会在 `part["ns"]` 中携带其命名空间。subagent 在 tool call 内运行，因此其命名空间中有一段以 `tools:` 开头。冒号后的 ID 标识运行该 tool 的 task，而不是 tool call。subgraph 的段以运行它的 node 名称开头。
+
+| `stream.subagents` | 使用 `subgraphs=True` 的 `stream()` |
+| --- | --- |
+| `subagent.name` | subagent 的 `messages` part 上的 `metadata["lc_agent_name"]` |
+| `subagent.cause` | Deep Agents subagent 的 `metadata["lc_subagent_tool_call_id"]` |
+| `subagent.path` | `part["ns"]` |
+| `subagent.messages` | `part["ns"]` 中带有 `tools:` 段的 `messages` part |
+| `subagent.status` | 启动它的 tool call 对应的 `tool-finished` 或 `tool-error` 事件 |
+
+<Note>
+`lc_subagent_tool_call_id` metadata 键要求 `deepagents>=0.7.33`。
+</Note>
+
+在 Deep Agents agent 中，`task` tool call 的 `input` 会在 `subagent_type` 中指定 subagent 名称，并在 `description` 中保存其任务。对于由 tool 调用的 `create_agent` subagent，`lc_agent_name` 保存你传给 `create_agent` 的 `name`。更多信息请参阅[子图输出](/oss/langgraph/streaming#subgraph-outputs)和 [Deep Agents 流式传输](/oss/deepagents/streaming)。
+
+## 替换 stream transformer
+
+之前：
+
+```python
+stream = agent.stream_events(
+    inputs,
+    version="v3",
+    transformers=[ToolActivityTransformer],
+)
+for activity in stream.extensions["tool_activity"]:
+    print(activity)
+```
+
+之后：
+
+<MigrateEventStreamingCustomPy />
+
+stream transformer 会将 protocol event 转换为 `stream.extensions` 上的投影。使用 `stream()` 时，请在数据产生的位置写入数据：在 tool、node 或 middleware hook 中调用 @[`get_stream_writer`]，并使用 `stream_mode="custom"` 读取。只对来自其他 stream mode 的事件进行重塑的 transformer，应改为在你遍历这些 mode 的循环中编写相应代码。传给 `create_agent(transformers=...)` 或在 middleware 上注册的 transformer 只会在事件流式传输中运行。更多信息请参阅[自定义数据](/oss/langgraph/streaming#custom-data)。
+
+<Warning>
+`PIIMiddleware` 通过 stream transformer 对流式输出进行脱敏，因此这种脱敏仅适用于事件流式传输。使用 `stream()` 时，stream mode 会在模型输出和 tool 结果产生时直接传输它们，此时 middleware 尚未在 state 中对其进行脱敏。如果读者不应看到 PII，请向他们发送最终 state 中的消息，而不是流式 token。
+</Warning>
+
+## 从 deployment 流式输出
+
+LangGraph SDK 的 `client.threads.stream` 是用于 deployment 的事件流式传输，且同样已弃用。请改用 `client.runs.stream`，它像 `stream()` 一样接受 stream mode。
+
+之前：
+
+```python
+async with client.threads.stream(assistant_id="agent") as thread:
+    await thread.run.start(input=inputs)
+    async for message in thread.messages:
+        async for token in message.text:
+            print(token, end="", flush=True)
+    final_state = await thread.output
+```
+
+之后：
+
+```python
+thread = await client.threads.create()
+
+async for chunk in client.runs.stream(
+    thread["thread_id"],
+    "agent",
+    input=inputs,
+    stream_mode=["messages-tuple", "values"],
+):
+    if chunk.event == "messages":
+        message_chunk, metadata = chunk.data
+        if message_chunk["type"] != "tool":
+            print(message_chunk["content"], end="", flush=True)
+    elif chunk.event == "values":
+        final_state = chunk.data
+```
+
+`messages-tuple` 还会以 `tool` 消息的形式携带 tool 结果，而 `thread.messages` 不包含这些结果，因此循环会跳过它们。
+
+| `client.threads.stream` | `client.runs.stream` |
+| --- | --- |
+| `thread.run.start(input=...)` | `client.runs.stream(thread_id, assistant_id, input=...)` |
+| `thread.messages` | `stream_mode="messages-tuple"`，事件名为 `messages` |
+| `thread.values`、`thread.output` | `stream_mode="values"`，最后一个 `values` 事件 |
+| `thread.tool_calls` | `stream_mode="tools"`，事件名为 `tools` |
+| `thread.subgraphs` | `stream_subgraphs=True`，会将 subgraph 的事件命名为 `<mode>\|<namespace>` |
+| `thread.interrupted`、`thread.interrupts` | `values` 事件中的 `__interrupt__` 键 |
+| `thread.run.respond(...)` | `client.runs.stream(thread_id, assistant_id, command={"resume": ...})` |
+| 重新加入 run 的 stream | `client.runs.join_stream(thread_id, run_id)` |
+| 跟踪 thread 上的每个 run | `client.threads.join_stream(thread_id)` |
+
+deployment 的 `tools` 事件与 `stream()` 的不同。每个事件的数据包含 `event`、`toolCallId` 和 `name`。`event` 为 `on_tool_start`（带 `input`）、`on_tool_event`（在 `data` 中带部分输出）、`on_tool_end`（带 `output`）或 `on_tool_error`。
+
+<Note>
+在 deployment 上，`stream_mode="tools"` 要求 Agent Server 0.19.0 或更高版本（`langgraph-api>=0.19.0`）以及 `langgraph>=1.2.19`。
+</Note>
+
+更多信息请参阅 [Streaming API](/langsmith/streaming)。
+
+## 另请参阅
+
+- [流式输出](/oss/langgraph/streaming)
+- [Agent 流式输出](/oss/langchain/streaming)
+- [Deep Agents 流式传输](/oss/deepagents/streaming)
+- [Interrupts](/oss/langgraph/interrupts)
+- [Streaming API](/langsmith/streaming)
+- [LangGraph 事件流式传输](/oss/langgraph/event-streaming)（已弃用）
+- [LangChain 事件流式传输](/oss/langchain/event-streaming)（已弃用）
+- [Deep Agents 事件流式传输](/oss/deepagents/event-streaming)（已弃用）
+- [事件流式传输 API](/langsmith/event-streaming)（已弃用）
