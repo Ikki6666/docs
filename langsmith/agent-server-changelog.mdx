@@ -10,6 +10,8 @@ rss: true
 
 [Agent Server](/langsmith/agent-server) 是一个用于创建和管理 agent 型应用的 API 平台。它内置持久化、任务队列，并支持大规模部署、配置和运行 assistants（agentic workflows）。本 changelog 记录了 Agent Server 各版本中所有重要更新、功能和修复。
 
+对于会改变客户端从 stream 接收内容的修复，请参见[流式行为变更](/langsmith/streaming-behavior-changes)。
+
 {/* 为了保持 changelog 条目完整、可核对且便于后续同步更新，以下 release notes 保留原始结构与原文内容。Release cadence、版本汇总等说明性文字已译为中文。 */}
 
 ## 发布节奏
@@ -22,13 +24,129 @@ rss: true
 
 部署默认使用最新的 `stable` 版本，并在每次新 revision 时自动更新到最新的 `stable` 版本。如需固定到某个版本，请在 langgraph.json 中将 [`api_version`](/langsmith/cli#pinning-api-version) 设置为目标版本。
 
-## v0.20
+## v0.21
 
-最新版本：`0.20.0rc6`
+最新版本：`0.21.0rc3`
 
 <Callout icon="info" color="#F59E0B">
-此 minor 版本仍是 release candidate。最新的稳定版本是 `0.19.3`。
+此 minor 版本仍是 release candidate。最新的稳定版本是 `0.20.2`。
 </Callout>
+### 变更
+
+#### 新功能
+- 新增需显式启用的 thread GIN index pending list 后台清理（`LS_GIN_CLEANUP_ENABLED`、`LS_GIN_CLEANUP_INTERVAL_MS`），防止在 thread 表较大时创建 run 出现 lock 超时。
+- 新增 `LS_APM_DATADOG_USE_EXTERNAL_AGENT`，用于将 Datadog traces 发送到现有的 Datadog Agent（sidecar 或主机），而不是内嵌 agent
+- 为 thread stream 新增 `run_status` 事件（`lifecycle` 和 `run_modes` 模式），用于报告 run 状态的每次变更，包括在启动前排队或取消的 run。
+- 新增 `CORE_LOG_FILE`，用于将 core gRPC 应用日志镜像到文件，并支持基于 rename 的轮转。
+- Cron 创建端点接受可选的 `cron_id` 和 `if_exists`（`raise` 或 `do_nothing`），因此客户端可以幂等地创建 cron。
+- 多进程 dispatch 会写入与单进程相同的 run 启动、结果和失败日志行，并且每行日志都会说明它是由平台还是由 deployment 的代码写入（`origin`）。
+- 在 A2A 端点中新增对 A2UI v1.0 的支持，与 v0.9 并存，包括 UI 与 agent 之间的双向函数调用
+- 在多进程 dispatch 中，日志行会指出执行每个 run 的 executor 进程，非 JSON 的 executor 输出会连同其 executor id 一起以 JSON 写入。
+- 通过在 event loop 上内联序列化小型 stream 事件，而不是把每个事件都卸载到线程池，降低每个 token 的流式传输开销。
+- 为所有 deployment 的 Prometheus `/metrics` 端点新增 `lg_api_run_success_counter_total` 和 `lg_api_run_failed_terminal_counter_total`（按 `error_category` 标记），并将对已禁用 agent 的调用（`agent_disabled`）和被拒绝的 interrupt resume（`refused_resume`）计为 run 失败。
+- 当调用方要求时，允许通过 `cache_set` 设置的服务器端缓存条目最多保留 7 天，`swr` 条目最多保留 6 天。没有 TTL 的条目仍会在 24 小时后过期。
+- 为 `lg_api_http_requests_total` 中的 5xx 响应新增 `error_category` 标签，将路由前就已回答的请求计入 `path="not-routed"`，并把由 custom auth、priority callback、route 和 checkpointer 导致的 run 与 API 失败归因到用户代码。访问日志记录器现在会在自定义 middleware 之前运行：如果你会记录请求 header，而 middleware 会移除某个敏感 header，请将其加入 `http.logging_headers.excludes`。
+- run 接受 `langsmith_tracer.project_names`，即最多 10 个额外 LangSmith project 的列表，每个 project 都会收到该 run traces 的副本。
+- 通过直接传递原始 JSON 字节而不进行中间解析，改善 thread 读取延迟和内存占用。
+
+#### 修复
+- 当 Redis 达到内存限制时继续向活跃订阅者流式传输事件，释放过期的 stream 条目以便 Redis 自行恢复，并告知正在恢复的客户端哪些事件无法存储。
+- 修复 in-memory runtime（`langgraph dev`）上的 thread stream 在同时向一个 thread 发布两个事件时有时丢弃一个事件的问题。
+- 将捆绑的 langgraph 升级到 1.2.25。节点写入的消息现在会在 `updates` stream 事件中携带其保存的 id，重放时也会保留这些 id。
+- 避免长时间读取 thread history 阻塞同一服务器上的其他请求和正在运行的 stream。
+- 修复 rollback 在使用 DeltaChannel 的 thread 上留下已取消 run 的 checkpoint 的问题，包括在 pending 时回滚的 run。
+- 将 Deep Agents 从 thread state 移出的 image 或 file（其 `deepagents_blob` digest）保留在 thread transcript 中，而不是将其丢弃。
+- 将 run 和 sweep 失败 metrics 初始化为零，以便 Prometheus 在抓取基线后能统计到第一个事件。
+- 修复本地开发服务器在 Windows 上启动时偶发 `PermissionError` 的问题。
+- 修复从过去的 checkpoint 分叉或更新 subgraph 的 state update 之后 thread values 和 status 不正确的问题，该问题会把 forked-from 或 subgraph state 存储到 thread 上。
+- 修复当 `before` 是 checkpoint config 时使用 `before` 进行 thread history 分页的问题；该问题会在 in-memory runtime 上再次返回最新的 checkpoint，并在 Postgres runtime 的 Python checkpointer 上以 500 失败。
+- Deep Agents 从 thread state 移出的 image 或 file 会在 transcript data block 的 `extras` 下保留其 `deepagents_blob` digest。
+- 在加载或保存 checkpoint 时保留 run 被取消的原因。
+- 修复 thread 或其 run 本身被删除后，run 仍继续运行、调用 tools 并写入 checkpoint 的问题。删除正在运行的 run 现在还会释放其 thread，并启动该 thread 的下一个 queued run。Delete run endpoint 已弃用：请改用 `action=rollback` 取消 run。
+- 修复删除正在运行的 run，或使用 `action=rollback` 取消它时，清除其 thread 因较早 run 产生的 error 的问题。
+- 对于启用 `LANGGRAPH_THREAD_HISTORY_MAX_STATE_BYTES` 并使用 `select` 的 thread history 请求，降低序列化开销。
+- 当启用异步 publish 队列时，发布在耗尽重试后停止该 run 剩余部分的 stream 发布，因此 run 不再在 stream 中断期间停滞。超过 stream publish 速率限制突发额度的单个事件会被替换为 gap，而不是让 stream 失败。
+- 修复 `keep_latest` thread pruning 和 thread TTL 在具有 DeltaChannels 的 thread（例如 deep agent thread）上仍保留每个 checkpoint 的问题。现在 pruning 只保留读取每个 thread 最新 state 所需的 checkpoint。
+- 修复当 BYOC 或自托管 deployment 使用组织级 LangSmith API key 时 Agent Server 启动失败的问题。
+
+#### 安全
+- 阻止未认证的 `/info` 端点报告 workspace 和 deployment ID。
+- 更新捆绑的 Datadog init binary，以修复存在漏洞的依赖项。
+- 要求所有平台使用 cryptography 50.0.0 或更高版本，包括从源码构建该依赖项的 Intel macOS。
+- 在启用 custom auth 的 deployment 中，对 cancel-on-disconnect 以及删除 assistant 及其 thread 的操作强制执行 thread 更新和删除权限。
+- 用 meteorjson 替换 orjson，以修复已披露的漏洞。在 Agent Server 镜像中，导入 orjson 的代码现在会加载 meteorjson。
+
+#### 一般说明
+- 要求 protobuf 7（7.35.1 或更高版本）和 grpcio 1.86。依赖项将 protobuf 固定为低于 7 的 deployment 必须升级。
+
+<Accordion title="v0.21 releases">
+<Update label="2026-12-11" tags={["agent-server"]}>
+## v0.21.0rc3
+
+### 修复
+- 修复当 BYOC 或自托管 deployment 使用组织级 LangSmith API key 时 Agent Server 启动失败的问题。
+
+</Update>
+<Update label="2026-12-10" tags={["agent-server"]}>
+## v0.21.0rc2
+
+### 安全
+- 用 meteorjson 替换 orjson，以修复已披露的漏洞。在 Agent Server 镜像中，导入 orjson 的代码现在会加载 meteorjson。
+
+</Update>
+<Update label="2026-12-10" tags={["agent-server"]}>
+## v0.21.0rc1
+
+### 新功能
+- 新增需显式启用的 thread GIN index pending list 后台清理（`LS_GIN_CLEANUP_ENABLED`、`LS_GIN_CLEANUP_INTERVAL_MS`），防止在 thread 表较大时创建 run 出现 lock 超时。
+- 新增 `LS_APM_DATADOG_USE_EXTERNAL_AGENT`，用于将 Datadog traces 发送到现有的 Datadog Agent（sidecar 或主机），而不是内嵌 agent
+- 为 thread stream 新增 `run_status` 事件（`lifecycle` 和 `run_modes` 模式），用于报告 run 状态的每次变更，包括在启动前排队或取消的 run。
+- 新增 `CORE_LOG_FILE`，用于将 core gRPC 应用日志镜像到文件，并支持基于 rename 的轮转。
+- Cron 创建端点接受可选的 `cron_id` 和 `if_exists`（`raise` 或 `do_nothing`），因此客户端可以幂等地创建 cron。
+- 多进程 dispatch 会写入与单进程相同的 run 启动、结果和失败日志行，并且每行日志都会说明它是由平台还是由 deployment 的代码写入（`origin`）。
+- 在 A2A 端点中新增对 A2UI v1.0 的支持，与 v0.9 并存，包括 UI 与 agent 之间的双向函数调用
+- 在多进程 dispatch 中，日志行会指出执行每个 run 的 executor 进程，非 JSON 的 executor 输出会连同其 executor id 一起以 JSON 写入。
+- 通过在 event loop 上内联序列化小型 stream 事件，而不是把每个事件都卸载到线程池，降低每个 token 的流式传输开销。
+- 为所有 deployment 的 Prometheus `/metrics` 端点新增 `lg_api_run_success_counter_total` 和 `lg_api_run_failed_terminal_counter_total`（按 `error_category` 标记），并将对已禁用 agent 的调用（`agent_disabled`）和被拒绝的 interrupt resume（`refused_resume`）计为 run 失败。
+- 当调用方要求时，允许通过 `cache_set` 设置的服务器端缓存条目最多保留 7 天，`swr` 条目最多保留 6 天。没有 TTL 的条目仍会在 24 小时后过期。
+- 为 `lg_api_http_requests_total` 中的 5xx 响应新增 `error_category` 标签，将路由前就已回答的请求计入 `path="not-routed"`，并把由 custom auth、priority callback、route 和 checkpointer 导致的 run 与 API 失败归因到用户代码。访问日志记录器现在会在自定义 middleware 之前运行：如果你会记录请求 header，而 middleware 会移除某个敏感 header，请将其加入 `http.logging_headers.excludes`。
+- run 接受 `langsmith_tracer.project_names`，即最多 10 个额外 LangSmith project 的列表，每个 project 都会收到该 run traces 的副本。
+- 通过直接传递原始 JSON 字节而不进行中间解析，改善 thread 读取延迟和内存占用。
+
+### 修复
+- 当 Redis 达到内存限制时继续向活跃订阅者流式传输事件，释放过期的 stream 条目以便 Redis 自行恢复，并告知正在恢复的客户端哪些事件无法存储。
+- 修复 in-memory runtime（`langgraph dev`）上的 thread stream 在同时向一个 thread 发布两个事件时有时丢弃一个事件的问题。
+- 将捆绑的 langgraph 升级到 1.2.25。节点写入的消息现在会在 `updates` stream 事件中携带其保存的 id，重放时也会保留这些 id。
+- 避免长时间读取 thread history 阻塞同一服务器上的其他请求和正在运行的 stream。
+- 修复 rollback 在使用 DeltaChannel 的 thread 上留下已取消 run 的 checkpoint 的问题，包括在 pending 时回滚的 run。
+- 将 Deep Agents 从 thread state 移出的 image 或 file（其 `deepagents_blob` digest）保留在 thread transcript 中，而不是将其丢弃。
+- 将 run 和 sweep 失败 metrics 初始化为零，以便 Prometheus 在抓取基线后能统计到第一个事件。
+- 修复本地开发服务器在 Windows 上启动时偶发 `PermissionError` 的问题。
+- 修复从过去的 checkpoint 分叉或更新 subgraph 的 state update 之后 thread values 和 status 不正确的问题，该问题会把 forked-from 或 subgraph state 存储到 thread 上。
+- 修复当 `before` 是 checkpoint config 时使用 `before` 进行 thread history 分页的问题；该问题会在 in-memory runtime 上再次返回最新的 checkpoint，并在 Postgres runtime 的 Python checkpointer 上以 500 失败。
+- Deep Agents 从 thread state 移出的 image 或 file 会在 transcript data block 的 `extras` 下保留其 `deepagents_blob` digest。
+- 在加载或保存 checkpoint 时保留 run 被取消的原因。
+- 修复 thread 或其 run 本身被删除后，run 仍继续运行、调用 tools 并写入 checkpoint 的问题。删除正在运行的 run 现在还会释放其 thread，并启动该 thread 的下一个 queued run。Delete run endpoint 已弃用：请改用 `action=rollback` 取消 run。
+- 修复删除正在运行的 run，或使用 `action=rollback` 取消它时，清除其 thread 因较早 run 产生的 error 的问题。
+- 对于启用 `LANGGRAPH_THREAD_HISTORY_MAX_STATE_BYTES` 并使用 `select` 的 thread history 请求，降低序列化开销。
+- 当启用异步 publish 队列时，发布在耗尽重试后停止该 run 剩余部分的 stream 发布，因此 run 不再在 stream 中断期间停滞。超过 stream publish 速率限制突发额度的单个事件会被替换为 gap，而不是让 stream 失败。
+- 修复 `keep_latest` thread pruning 和 thread TTL 在具有 DeltaChannels 的 thread（例如 deep agent thread）上仍保留每个 checkpoint 的问题。现在 pruning 只保留读取每个 thread 最新 state 所需的 checkpoint。
+
+### 安全
+- 阻止未认证的 `/info` 端点报告 workspace 和 deployment ID。
+- 更新捆绑的 Datadog init binary，以修复存在漏洞的依赖项。
+- 要求所有平台使用 cryptography 50.0.0 或更高版本，包括从源码构建该依赖项的 Intel macOS。
+- 在启用 custom auth 的 deployment 中，对 cancel-on-disconnect 以及删除 assistant 及其 thread 的操作强制执行 thread 更新和删除权限。
+
+### 一般说明
+- 要求 protobuf 7（7.35.1 或更高版本）和 grpcio 1.86。依赖项将 protobuf 固定为低于 7 的 deployment 必须升级。
+
+</Update>
+</Accordion>
+
+## v0.20
+
+最新版本：`0.20.2`
 ### 变更
 
 #### 新功能
@@ -47,6 +165,8 @@ rss: true
 - 新增 `LS_APM_DATADOG_USE_EXTERNAL_AGENT`，用于将 Datadog traces 发送到现有的 Datadog Agent（sidecar 或主机），而不是内嵌 agent
 - 新增 `CORE_LOG_FILE`，用于将 core gRPC 应用日志镜像到文件，并支持基于 rename 的轮转。
 - 为 thread stream 新增 `run_status` 事件（`lifecycle` 和 `run_modes` 模式），在每次 run 状态变更时发送；当 Redis 达到内存限制时继续向活跃订阅者流式传输；并修复 `langgraph dev` 的 thread stream 有时丢失事件的问题。
+- 通过在 event loop 上内联序列化小型 stream 事件，而不是把每个事件都卸载到线程池，降低每个 token 的流式传输开销。
+- 通过直接传递原始 JSON 字节而不进行中间解析，改善 thread 读取延迟和内存占用。
 
 #### 修复
 - 修复数据库写入停止响应时 checkpoint 写入无限期挂起的问题。`CHECKPOINT_MAX_BATCH_SIZE`、`CHECKPOINT_BATCH_DELAY`、`CHECKPOINT_QUEUE_SIZE` 和 `CHECKPOINT_PEEK_TIMEOUT` 设置现在会生效。
@@ -72,6 +192,9 @@ rss: true
 - Deep Agents 从 thread state 移出的 image 或 file 会在 transcript data block 的 `extras` 下保留其 `deepagents_blob` digest。
 - 修复 `keep_latest` thread pruning 和 thread TTL 在具有 DeltaChannels 的 threads（例如 deep agent threads）上仍保留每个 checkpoint 的问题。现在 pruning 只保留读取每个 thread 最新 state 所需的 checkpoints。修复 rollback 在使用 DeltaChannel 的 threads 上保留已取消 run 的 checkpoints 的问题，包括在 pending 时回滚的 runs。
 - 修复 thread 或其 run 本身被删除后，runs 仍继续运行、调用 tools 并写入 checkpoints 的问题。删除正在运行的 run 现在还会释放其 thread，并启动该 thread 的下一个 queued run。Delete run endpoint 已弃用：请改用 `action=rollback` 取消 run。同时修复删除正在运行的 run，或使用 `action=rollback` 取消它时，清除其 thread 因较早 run 产生的 error 的问题。
+- 对于启用 `LANGGRAPH_THREAD_HISTORY_MAX_STATE_BYTES` 并使用 `select` 的 thread history 请求，降低序列化开销。
+- 当启用异步 publish 队列时，发布在耗尽重试后停止该 run 剩余部分的 stream 发布，因此 run 不再在 stream 中断期间停滞。超过 stream publish 速率限制突发额度的单个事件会被替换为 gap，而不是让 stream 失败。当调用方要求时，允许通过 `cache_set` 设置的服务器端缓存条目最多保留 7 天，`swr` 条目最多保留 6 天。没有 TTL 的条目仍会在 24 小时后过期。
+- 修复当 BYOC 或自托管 deployment 使用组织级 LangSmith API key 时 Agent Server 启动失败的问题。
 
 #### 安全
 - Wolfi -fips 镜像中的 Python 包（psycopg、cryptography、grpcio）现在使用镜像内经过 FIPS 验证的 OpenSSL，而不是它们各自捆绑的副本。
@@ -86,11 +209,45 @@ rss: true
 - 将 Go 依赖项和 Go 工具链更新到已修补版本，以应对已发布的安全公告。
 - 阻止 self-hosted 日志导出发送异常消息和 traceback。
 - 要求 cryptography 50 或更高版本；Intel macOS 会从源码构建该依赖项。
+- 用 meteorjson 替换 orjson，以修复已披露的漏洞。在 Agent Server 镜像中，导入 orjson 的代码现在会加载 meteorjson。
 
 #### 一般说明
 - 不再支持低于 1.2.6 的 langgraph 版本；该变更修复了嵌套 subgraph checkpoint 被保存在父级 namespace 下的问题。
 
 <Accordion title="v0.20 releases">
+<Update label="2026-12-11" tags={["agent-server"]}>
+## v0.20.2
+
+### 修复
+- 修复当 BYOC 或自托管 deployment 使用组织级 LangSmith API key 时 Agent Server 启动失败的问题。
+
+</Update>
+<Update label="2026-12-10" tags={["agent-server"]}>
+## v0.20.1
+
+### 安全
+- 用 meteorjson 替换 orjson，以修复已披露的漏洞。在 Agent Server 镜像中，导入 orjson 的代码现在会加载 meteorjson。
+
+</Update>
+<Update label="2026-12-10" tags={["agent-server"]}>
+## v0.20.0
+
+### 安全
+- 包含依赖项和安全维护更新。
+
+</Update>
+<Update label="2026-12-10" tags={["agent-server"]}>
+## v0.20.0rc7
+
+### 新功能
+- 通过在 event loop 上内联序列化小型 stream 事件，而不是把每个事件都卸载到线程池，降低每个 token 的流式传输开销。
+- 通过直接传递原始 JSON 字节而不进行中间解析，改善 thread 读取延迟和内存占用。
+
+### 修复
+- 对于启用 `LANGGRAPH_THREAD_HISTORY_MAX_STATE_BYTES` 并使用 `select` 的 thread history 请求，降低序列化开销。
+- 当启用异步 publish 队列时，发布在耗尽重试后停止该 run 剩余部分的 stream 发布，因此 run 不再在 stream 中断期间停滞。超过 stream publish 速率限制突发额度的单个事件会被替换为 gap，而不是让 stream 失败。当调用方要求时，允许通过 `cache_set` 设置的服务器端缓存条目最多保留 7 天，`swr` 条目最多保留 6 天。没有 TTL 的条目仍会在 24 小时后过期。
+
+</Update>
 <Update label="2026-12-08" tags={["agent-server"]}>
 ## v0.20.0rc6
 
@@ -195,7 +352,7 @@ rss: true
 
 ## v0.19
 
-最新版本：`0.19.3`
+最新版本：`0.19.6`
 ### 变更
 
 #### 新功能
@@ -231,14 +388,42 @@ rss: true
 - 当 Redis 达到内存限制时继续向活跃订阅者流式传输事件，释放过期的 stream 条目以便 Redis 自行恢复，并告知正在恢复的客户端哪些事件无法存储。
 - 修复对在启动前已被取消或已经结束的 run 执行 join 时不返回结果的问题：run stream join 现在会以该 run 的 error 结束，`/join` 和 `/wait` 会将其作为 `__error__` 返回。
 - 当 run 流式传输子图（`stream_subgraphs=True`）时，仅从根图存储 thread 的 `status`、`values` 和 `interrupts`，以及 webhook 的 `values`，与不流式传输子图的 run 行为一致。此前，子图的最后一个 checkpoint 可能成为 thread 的存储状态。当子图在 interrupt 处等待时，`GET /threads/{thread_id}` 不再返回子图节点写入的值；请从 `GET /threads/{thread_id}/state?subgraphs=true` 中暂停任务的 `state` 读取这些值。此外，当恢复的任务失败时，会在 thread 上保留该 interrupt。
+- 修复本地开发服务器在 Windows 上启动时偶发 `PermissionError` 的问题。
+- 修复当 BYOC 或自托管 deployment 使用组织级 LangSmith API key 时 Agent Server 启动失败的问题。
 
 #### 安全
 - 将捆绑的 langgraph 升级到 1.2.14（GHSA-3fx2-cqw9-xr3c），并将 langgraph-checkpoint-postgres 升级到 3.1.3（GHSA-6hmw-9432-67qq）。run 输出以及 `values` 和 `updates` stream event 中的 interrupt 现在包含 `response_schema`（未设置时为 `null`）。
+- 要求 cryptography 50 或更高版本；Intel macOS 会从源码构建该依赖项。
+- 用 meteorjson 替换 orjson，以修复已披露的漏洞。在 Agent Server 镜像中，导入 orjson 的代码现在会加载 meteorjson。
 
 #### 一般说明
 - The Agent Server OpenAPI spec is now titled "LangSmith Agent Server".
 
 <Accordion title="v0.19 releases">
+<Update label="2026-12-11" tags={["agent-server"]}>
+## v0.19.6
+
+### 修复
+- 修复当 BYOC 或自托管 deployment 使用组织级 LangSmith API key 时 Agent Server 启动失败的问题。
+
+</Update>
+<Update label="2026-12-10" tags={["agent-server"]}>
+## v0.19.5
+
+### 修复
+- 修复本地开发服务器在 Windows 上启动时偶发 `PermissionError` 的问题。
+
+### 安全
+- 用 meteorjson 替换 orjson，以修复已披露的漏洞。在 Agent Server 镜像中，导入 orjson 的代码现在会加载 meteorjson。
+
+</Update>
+<Update label="2026-12-10" tags={["agent-server"]}>
+## v0.19.4
+
+### 安全
+- 要求 cryptography 50 或更高版本；Intel macOS 会从源码构建该依赖项。
+
+</Update>
 <Update label="2026-12-03" tags={["agent-server"]}>
 ## v0.19.3
 
@@ -381,7 +566,7 @@ rss: true
 
 ## v0.18
 
-最新版本：`0.18.8`
+最新版本：`0.18.9`
 ### 变更
 
 #### 新功能
@@ -477,8 +662,16 @@ rss: true
 - 将 JavaScript runtime 中锁定的 Vite 版本更新到已修补版本，以应对已发布的安全公告。
 - 更新捆绑的 Datadog init binary，以修复存在漏洞的依赖项。
 - 更新捆绑的 PostgreSQL driver，以应对已发布的安全公告。
+- 用 meteorjson 替换 orjson，以修复已披露的漏洞。在 Agent Server 镜像中，导入 orjson 的代码现在会加载 meteorjson。
 
 <Accordion title="v0.18 releases">
+<Update label="2026-12-10" tags={["agent-server"]}>
+## v0.18.9
+
+### 安全
+- 用 meteorjson 替换 orjson，以修复已披露的漏洞。在 Agent Server 镜像中，导入 orjson 的代码现在会加载 meteorjson。
+
+</Update>
 <Update label="2026-12-07" tags={["agent-server"]}>
 ## v0.18.8
 

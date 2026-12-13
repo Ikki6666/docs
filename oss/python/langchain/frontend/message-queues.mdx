@@ -25,39 +25,40 @@ import UseStreamTypeInference from '/snippets/python/oss/use-stream-type-inferen
 
 消息队列通过立即接受所有提交并按顺序处理来解决这个问题。
 
-这是一种智能体 UX 原语，而不只是一个外观上的聊天功能。SDK 会把队列作为 stream controller 的一部分进行跟踪，因此你的 UI 可以显示待处理工作、取消过期请求，并在当前运行继续时保持 composer 可用。
+这是一种智能体 UX 原语，而不只是外观上的聊天功能。默认情况下，队列位于服务器上，因此排队的消息在页面重新加载后仍会保留，并会显示在其他标签页中。你的 UI 可以显示待处理工作、取消过期请求，并在当前运行继续时保持 composer 可用。
 
 ## 工作方式
 
-当你希望某次提交排在当前运行的请求后面时，请传入 `multitaskStrategy: "enqueue"`。在智能体处理期间，排队提交会被加入当前线程的队列。当前运行完成后，下一条排队消息会自动分发。
+当运行正在流式传输时提交的消息会在队列中等待，并在当前运行结束后开始。默认情况下，每条排队消息都是该线程在服务器队列中的一个待处理运行。向 `useStream` 传入 `queue: "local"`，可以把队列保留在页面中，这样页面重新加载后队列就会丢失。
 
-使用对应框架的 queue helper 读取队列状态：
+要停止当前运行并立即开始新消息，请在该次提交时传入 `multitaskStrategy: "interrupt"`。随后服务器还会取消该线程上排队的运行。
+
+使用 `useSubmissionQueue(stream)` 读取队列状态：
 
 | 属性 | 类型 | 说明 |
 |---|---|---|
-| `queue.entries` | `SubmissionQueueEntry[]` | 所有待处理队列项的数组 |
+| `queue.entries` | `readonly SubmissionQueueEntry[]` | 待处理的队列项，最旧的在前 |
 | `queue.size` | `number` | 当前队列中的条目数 |
-| `queue.cancel(id)` | `(id: string) => Promise<void>` | 按 ID 取消某个排队项 |
-| `queue.clear()` | `() => Promise<void>` | 取消所有排队项 |
+| `queue.cancel(id)` | `(id: string) => Promise<boolean>` | 移除一个条目并取消其在服务器上的运行。当没有条目具有该 ID 时解析为 `false` |
+| `queue.clear()` | `() => Promise<void>` | 移除所有条目并取消它们的运行。当前运行会继续 |
 
 每个 [SubmissionQueueEntry](https://reference.langchain.com/javascript/langchain-react/SubmissionQueueEntry) 对象包含：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `id` | `string` | 该队列项的唯一标识符 |
+| `runId` | `string \| undefined` | 该排队运行的 ID；条目进入服务器队列等待后可用 |
 | `values` | `object` | 提交的输入值（包括消息） |
 | `options` | `object` | 随提交一起传入的额外选项 |
-| `createdAt` | `string` | 队列项创建时的 ISO 时间戳 |
+| `createdAt` | `Date` | 队列项创建的时间 |
 
 ## 设置 `useStream`
 
-先把 [`useStream`](https://reference.langchain.com/javascript/langchain-react/index/useStream) 连接到智能体后端，再为你的框架配上 submission queue helper。在运行进行时调用 `stream.submit()` 发送消息；对应该排到当前请求后面的提交，传入 `multitaskStrategy: "enqueue"`。读取 `queue.entries` 和 `queue.size` 来渲染待处理工作，并使用 `queue.cancel()` 或 `queue.clear()` 在它们开始处理前移除。
+先把 [`useStream`](https://reference.langchain.com/javascript/langchain-react/index/useStream) 连接到智能体，再把 stream 传给 `useSubmissionQueue`。在运行进行时调用 `stream.submit()` 发送消息。每条消息都会排到当前运行之后。读取 `queue.entries` 和 `queue.size` 来渲染待处理工作，并使用 `queue.cancel()` 或 `queue.clear()` 在条目开始处理前将其移除。
 
 <UseStreamTypeInference />
 
-<CodeGroup>
-
-```tsx React
+```tsx
 import { useStream, useSubmissionQueue } from "@langchain/react";
 
 function Chat() {
@@ -73,126 +74,41 @@ function Chat() {
     });
   };
 
-  const pendingCount = queue.size;
-  const entries = queue.entries;
-
   return (
     <div>
       <MessageList messages={stream.messages} />
-      {pendingCount > 0 && <QueueList entries={entries} queue={queue} />}
+      {queue.size > 0 && <QueueList queue={queue} />}
       <ChatInput onSubmit={handleSubmit} />
     </div>
   );
 }
 ```
 
-```vue Vue
-<script setup lang="ts">
-import { useStream, useSubmissionQueue } from "@langchain/vue";
-import { computed } from "vue";
-
-const stream = useStream<typeof myAgent>({
-  apiUrl: "http://localhost:2024",
-  assistantId: "simple_agent",
-});
-const queue = useSubmissionQueue(stream);
-
-function handleSubmit(text: string) {
-  stream.submit({
-    messages: [{ type: "human", content: text }],
-  });
-}
-
-const pendingCount = computed(() => queue.size.value);
-const entries = computed(() => queue.entries.value);
-</script>
-
-<template>
-  <div>
-    <MessageList :messages="stream.messages" />
-    <QueueList v-if="pendingCount > 0" :entries="entries" :queue="queue" />
-    <ChatInput @submit="handleSubmit" />
-  </div>
-</template>
-```
-
-```svelte Svelte
-<script lang="ts">
-  import { useStream, useSubmissionQueue } from "@langchain/svelte";
-
-  const stream = useStream<typeof myAgent>({
-    apiUrl: "http://localhost:2024",
-    assistantId: "simple_agent",
-  });
-  const queue = useSubmissionQueue(stream);
-
-  function handleSubmit(text: string) {
-    stream.submit({
-      messages: [{ type: "human", content: text }],
-    });
-  }
-</script>
-
-<div>
-  <MessageList messages={stream.messages} />
-  {#if queue.size > 0}
-    <QueueList entries={queue.entries} {queue} />
-  {/if}
-  <ChatInput on:submit={(e) => handleSubmit(e.detail)} />
-</div>
-```
-
-```ts Angular
-import { Component } from "@angular/core";
-import { injectStream, injectSubmissionQueue } from "@langchain/angular";
-
-@Component({
-  selector: "app-chat",
-  template: `
-    <message-list [messages]="stream.messages()" />
-    @if (queue.size() > 0) {
-      <queue-list [entries]="queue.entries()" [queue]="queue" />
-    }
-    <chat-input (onSubmit)="handleSubmit($event)" />
-  `,
-})
-export class ChatComponent {
-  stream = injectStream<typeof myAgent>({
-    apiUrl: "http://localhost:2024",
-    assistantId: "simple_agent",
-  });
-  queue = injectSubmissionQueue(this.stream);
-
-  handleSubmit(text: string) {
-    this.stream.submit({
-      messages: [{ type: "human", content: text }],
-    });
-  }
-}
-```
-
-</CodeGroup>
-
 ## 显示队列
 
 构建一个 `QueueList` 组件，显示每条待处理消息并提供取消按钮。这样用户就能看见哪些内容在排队，也能移除不再需要的条目。
 
 ```tsx
-function QueueList({ entries, queue }) {
+import type { UseSubmissionQueueReturn } from "@langchain/react";
+
+type QueuedInput = { messages?: { content?: unknown }[] };
+
+function QueueList({ queue }: { queue: UseSubmissionQueueReturn<QueuedInput> }) {
   return (
     <div className="queue-panel">
       <div className="queue-header">
-        <span>Queued messages ({entries.length})</span>
+        <span>Queued messages ({queue.size})</span>
         <button onClick={() => queue.clear()}>Clear all</button>
       </div>
       <ul className="queue-entries">
-        {entries.map((entry) => {
-          const text = entry.values?.messages?.at(-1)?.content ?? "Pending...";
+        {queue.entries.map((entry) => {
+          const content = entry.values?.messages?.at(-1)?.content;
+          const text = typeof content === "string" ? content : "Pending...";
           return (
             <li key={entry.id} className="queue-entry">
               <span className="queue-text">{text}</span>
               <span className="queue-time">
-                {new Date(entry.createdAt).toLocaleTimeString()}
+                {entry.createdAt.toLocaleTimeString()}
               </span>
               <button
                 className="queue-cancel"
@@ -219,7 +135,7 @@ function QueueList({ entries, queue }) {
 
 ### 取消单个条目
 
-按 ID 从队列中移除某条特定消息。智能体会跳过它并继续处理下一条。
+按 ID 从队列中移除某条特定消息，同时取消其在服务器上的运行。智能体会跳过它并继续处理下一条。没有条目具有该 ID 时，`cancel` 会解析为 `false`。
 
 ```ts
 await queue.cancel(entryId);
@@ -239,35 +155,52 @@ await queue.clear();
 
 ## 使用 `onCreated` 串联后续提交
 
-当新的运行被创建时，`onCreated` 回调会被触发，为你提供一个以编程方式提交后续消息的钩子。这对于构建多步骤工作流很有用，其中下一个问题取决于上一次提交是否已被接受。
+`useStream` 的 `onCreated` 选项会在服务器接受由该钩子启动的运行后触发，并带有该运行的 `runId`。在其中提交后续消息，可以构建多步骤工作流，其中下一个问题取决于上一次提交是否已被接受。
 
-```ts
-stream.submit(
-  { messages: [{ type: "human", content: "What is quantum computing?" }] },
-  {
-    onCreated(run) {
-      console.log("Run created:", run.runId);
-      // Chain a follow-up
-      stream.submit({
-        messages: [{ type: "human", content: "Give me a simple analogy." }],
-      });
+```tsx
+import { useRef } from "react";
+import { useStream } from "@langchain/react";
+
+function Chat() {
+  const followUps = useRef<string[]>([]);
+
+  const stream = useStream<typeof myAgent>({
+    apiUrl: "http://localhost:2024",
+    assistantId: "simple_agent",
+    onCreated({ runId }) {
+      console.log("Run created:", runId);
+      for (const text of followUps.current.splice(0)) {
+        void stream.submit({ messages: [{ type: "human", content: text }] });
+      }
     },
-  }
-);
+  });
+
+  const askWithFollowUp = () => {
+    followUps.current = ["Give me a simple analogy."];
+    void stream.submit({
+      messages: [{ type: "human", content: "What is quantum computing?" }],
+    });
+  };
+
+  return <button onClick={askWithFollowUp}>Ask about quantum computing</button>;
+}
 ```
 
 这种模式会自然地填充队列。第一条消息立即开始处理，后续消息则排在它后面。
 
 ## 启动新线程
 
-当用户想开始一段全新对话时，更新传入 stream 的响应式 `threadId`。传入 `null` 会清除当前线程绑定；下一次提交将创建一个新线程。
+当用户想开始一段全新对话时，更新传入 stream 的响应式 `threadId`。传入 `null` 会清除当前线程绑定。下一次提交将创建一个新线程。切换线程会丢弃本页面为上一个线程排队的消息，并取消它们在服务器上的运行。
 
-<CodeGroup>
-
-```tsx React
+```tsx
 function NewThreadButton() {
   const [threadId, setThreadId] = useState<string | null>(null);
-  const stream = useStream<typeof myAgent>({ threadId, onThreadId: setThreadId });
+  const stream = useStream<typeof myAgent>({
+    apiUrl: "http://localhost:2024",
+    assistantId: "simple_agent",
+    threadId,
+    onThreadId: setThreadId,
+  });
 
   return (
     <button onClick={() => setThreadId(null)}>
@@ -276,45 +209,6 @@ function NewThreadButton() {
   );
 }
 ```
-
-```vue Vue
-<script setup lang="ts">
-const threadId = ref<string | null>(null);
-const stream = useStream<typeof myAgent>({
-  threadId,
-  onThreadId: (id) => (threadId.value = id),
-});
-</script>
-
-<template>
-  <button @click="threadId = null">New conversation</button>
-</template>
-```
-
-```svelte Svelte
-<script lang="ts">
-  let threadId = $state<string | null>(null);
-  const stream = useStream<typeof myAgent>({
-    threadId: () => threadId,
-    onThreadId: (id) => (threadId = id),
-  });
-</script>
-
-<button onclick={() => (threadId = null)}>New conversation</button>
-```
-
-```ts Angular
-threadId = signal<string | null>(null);
-stream = injectStream<typeof myAgent>({
-  threadId: this.threadId,
-  onThreadId: (id) => this.threadId.set(id),
-});
-
-// In template:
-// <button (click)="threadId.set(null)">New conversation</button>
-```
-
-</CodeGroup>
 
 ## 最佳实践
 

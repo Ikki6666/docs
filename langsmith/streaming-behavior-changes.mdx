@@ -1,0 +1,122 @@
+---
+title: 流式行为变更
+sidebarTitle: 流式行为变更
+description: Agent Server、LangGraph 和 LangChain 中的流式修复，说明应用收到的内容会怎样变化、谁会注意到每项变化，以及首次包含该变化的版本。
+---
+
+最近发布的 [Agent Server](/langsmith/agent-server)、[LangGraph](/oss/python/langgraph/overview) 和 [LangChain](/oss/python/langchain/overview) 修复了 run stream、thread stream 和 stream mode 中的 bug。其中一些修复会改变应用收到的内容，即使应用本身没有变化。本页可帮助你查明升级后 stream 为何看起来不同。每条记录都会说明变更内容、谁会注意到该变更，以及首次包含该变更的版本。每个新版本都会将其变更补充到本页。
+
+<Note>
+Agent Server 的条目会标明首个包含该变更的稳定版本。该版本的候选发布版（从 rc1 开始，例如 v0.19.0rc1）也包含该变更。只要使用该包版本或更高版本，无论 graph 在本地还是在 Agent Server 上运行，LangGraph 和 LangChain 条目都适用。
+</Note>
+
+## Agent Server
+
+这些变更会影响所有使用所列 Agent Server 版本或更高版本的 deployment。关于某个版本中的全部变更，请参阅 [Agent Server 更新日志](/langsmith/agent-server-changelog)。
+
+### run stream 以 `end` 事件结束
+
+run stream 现在以 `end` 事件结束。其数据包含 run ID 和 run 的最终状态。状态可以是 `success`（run 在 interrupt 处停止时也是该状态）、`error`、`timeout`、`interrupted`（已取消），无状态 run 还可以是 `rollback`。`POST /threads/{thread_id}/runs/stream`、`POST /runs/stream` 和 `GET /threads/{thread_id}/runs/{run_id}/stream` 都会发送该事件。thread stream 不会发送该事件。
+
+- **谁会注意到**：直接读取或通过 SDK 读取 run stream chunk 的代码会在末尾多收到一个 chunk，其事件为 `end`。Python SDK 的 `version="v2"` stream 格式不会包含它。将最后一个 chunk 视为 run 结果，或检查最后一个 chunk 是否为 `error` 事件的代码，需要跳过 `end`。
+- **首次发布**：Agent Server v0.19.0。[JS 开发服务器](/langsmith/cli#dev)从 `@langchain/langgraph-cli` 1.6.0 开始发送 `end`。
+
+### 加入已结束的 run 会报告其结果
+
+在 run 结束后加入该 run 的客户端，或等待一个在启动前就被取消的 run 的客户端，现在可以得知该 run 的结束方式。这适用于已取消的 run，也适用于仍是该 thread 最新 run 的失败或超时 run。此时，加入 run stream 会以与实时加入相同的 `error` 事件结束。`/join` 和 `/wait` 路由会将该错误作为 `__error__` 返回；对待处理的 run 执行带 `wait=true` 的取消操作也会如此。已取消 run 的错误为 `UserInterrupt`。此前，加入 stream 会在不发送任何事件的情况下关闭，而 `/join` 会返回已取消 run 的部分值。等待一个在待处理期间被取消的 run 会返回 `{}`。
+
+- **谁会注意到**：会加入或等待可能已经结束的 run 的应用，例如在 run 期间重新加载页面的客户端。将空 stream 或空结果视为成功的代码，现在会针对这些 run 收到错误。
+- **首次发布**：Agent Server v0.19.0。
+
+### thread stream 会通知已答复的 interrupt
+
+某些 run 会使用 `Command` 恢复，并在其中将 [interrupt ID 映射到恢复值](/oss/python/langgraph/interrupts#handling-multiple-interrupts)。对于这些 run，thread stream 现在会在 run 的 `metadata` 事件之后立即发送 `interrupts` 事件。其数据包含 run ID，并在 `answered` 下包含该 run 所答复的 interrupt 的 ID。监视该 thread 的其他客户端可以用它停止显示这些 interrupt。thread stream 会在默认的 `run_modes` 模式和 `lifecycle` 模式中发送该事件。run stream 和加入操作永远不会携带它。
+
+- **谁会注意到**：读取 [thread stream](/langsmith/streaming#stream-a-thread) 并且遇到未知事件名就报错的客户端。
+- **首次发布**：Agent Server v0.19.0。
+
+### values 和 updates 遵循输出 schema
+
+对于 JS graph，以及 `stream_mode` 包含 [`events`](/langsmith/streaming#stream-events) 的 Python run，`values` 和 `updates` 事件现在只携带 graph 输出 schema 中的键。对于 JS graph，`/runs/wait` 也只返回这些键。在 `events` stream 中，根 graph 的 `on_chain_end` 输出也遵循输出 schema。不带 `events` 的 Python run 此前已是这种行为，thread 的 state 保持不变。
+
+- **谁会注意到**：从这些事件或 `/runs/wait` 读取输出 schema 之外 state 键的应用。请改为从 thread 的 state 读取这些键。如果 JS graph 的输出 schema 不包含 `messages`，它在 `messages` stream mode 中也不会再收到 `messages/complete`。其 token 仍会以 `messages/partial` 到达。
+- **首次发布**：Agent Server v0.19.0。
+
+### Redis 会保留每个 run 的 stream 事件
+
+deployment 现在会按 [`RESUMABLE_STREAM_TTL_SECONDS`](/langsmith/env-var-cloud#resumable_stream_ttl_seconds) 指定的时长（默认 120 秒），将每个 run 的 stream 事件保存在 Redis 中。此前，只有使用 `stream_resumable=True` 创建的 run 才会保留其事件，除非将 [`FF_OPTIMIZED_STREAMING`](/langsmith/env-var-cloud#ff_optimized_streaming) 设置为 `true`。客户端现在可以使用 `Last-Event-ID` 重新加入任何 run；使用 `Last-Event-ID: -` 打开的 thread stream 会重放该时间窗口内仍保留的每个 run。
+
+- **谁会注意到**：[恢复 stream](/langsmith/streaming#resume-from-last-event) 的应用现在会收到并非以可恢复方式创建的 run 的事件。自托管 deployment 需要为这些事件分配更多 Redis 内存。要估算所需容量，请参阅[为流式输出设置 Redis 内存规模](/langsmith/agent-server-scale#size-redis-memory-for-streaming)。
+- **首次发布**：Agent Server v0.19.0。
+
+### 加入 run 的请求会拒绝格式错误的 `Last-Event-ID`
+
+对于带有格式错误的 `Last-Event-ID` header 的 run 加入请求 `GET /threads/{thread_id}/runs/{run_id}/stream`，服务器现在会像处理 thread stream 那样返回 422 响应。此前，加入请求会返回 200 响应，并以 `error` 事件结束其 stream。当本应发送给客户端的事件可能缺失时，run 加入和 thread stream 还会发送 `gap` 事件。例如，当 `Last-Event-ID` 早于已存储的最旧事件时，就会收到该事件。
+
+- **谁会注意到**：使用已存储或手动构造的 `Last-Event-ID` 恢复 run stream 的客户端。格式错误的 ID 现在会使请求失败，而不是让 stream 失败。
+- **首次发布**：Agent Server v0.19.0。
+
+### 被 Redis 切断的 stream 结束时不会发送 error 事件
+
+当 Redis 断开 run stream 或 thread stream 所读取的连接时，服务器现在会结束响应，但不发送 `error` 事件。随后各 LangGraph SDK 会使用 `Last-Event-ID` 重新连接。thread stream 现在会发送 `Location` header，因此也会重新连接。此前，这类 stream 会在 run 继续运行的情况下以 `error` 事件结束；如果使用 Redis Pub/Sub，则会在缺少事件的情况下继续。
+
+- **谁会注意到**：不通过 SDK 读取 SSE 响应、需要自行重新连接的客户端。通过 Redis Pub/Sub 读取 stream 的 deployment 也会受影响，前提是将 [`FF_OPTIMIZED_STREAMING`](/langsmith/env-var-cloud#ff_optimized_streaming) 设为 `false`，并使用启用了 [IAM 认证](/langsmith/configure-iam-auth)的 Amazon ElastiCache。ElastiCache 会在 12 小时后关闭这些连接，因此其打开的 thread stream 会每 12 小时结束并重新连接。使用基于 Starlette `BaseHTTPMiddleware` 的[自定义 middleware](/langsmith/custom-middleware)的 deployment 仍会发送 `error` 事件。
+- **首次发布**：Agent Server v0.19.0。
+
+### 超时的 run 以 error 事件结束
+
+超过 [`BG_JOB_TIMEOUT_SECS`](/langsmith/env-var-cloud#bg_job_timeout_secs) 的 run 现在会像失败的 run 一样，以携带 `TimeoutError` 的 `error` 事件结束其 stream。此前，其 stream 会像 run 成功一样结束。
+
+- **谁会注意到**：run 会达到 background run 超时（默认 24 小时）的应用。这些应用的客户端现在会为这些 run 收到错误。
+- **首次发布**：Agent Server v0.18.0。
+
+## LangGraph
+
+### task token 会作为调用方 graph 自身的 token 流式输出
+
+在 Python 中，从 [`@task`](/oss/python/langgraph/functional-api#task) 内调用的模型或 tool 产生的 `messages` 和 `tools` 事件，现在归属于调用该 task 的 graph。无需 `subgraphs=True` 即可流式输出这些事件，因此 Functional API agent 的 `messages` stream 会携带其 token。使用 `subgraphs=True` 时，其命名空间会从调用 node 的命名空间（例如 `("workflow:<task_id>",)`）移动到其所属 graph 自己的命名空间，在根 graph 中为 `()`。
+
+- **谁会注意到**：流式输出 graph、且该 graph 的 node 或 entrypoint 会调用 task，并按命名空间路由 `messages` 或 `tools` 事件的应用。此前，这些事件仅在 `subgraphs=True` 时、位于调用 node 的命名空间下到达。
+- **首次发布**：`langgraph` 1.2.19。
+
+### LangGraph.js 事件会携带其 graph 的命名空间
+
+在 LangGraph.js 中，`messages` 和 `tools` 事件现在会携带运行它们的 graph 的命名空间。它们不再以发起调用的 node 的段结尾。根 token 的命名空间为 `[]`，而不是 `["model:<task_id>"]` 这类值。开启 subgraph 后，Agent Server 会将它们作为 `messages` 事件流式输出，而不是 `messages|model:<task_id>`。未设置 `subgraphs: true` 时，subgraph 内部的事件不再流式输出，但 subgraph node 返回的消息仍会在该 node 结束时完整流式输出。在 `task()` 内调用的模型或 tool 所产生的事件，会作为调用方 graph 自身的事件流式输出。
+
+- **谁会注意到**：使用 JS graph 并读取 `messages` 或 `tools` 事件的命名空间或事件名的应用。会实时显示 subgraph token 的应用，现在需要在启动 run 时设置 `streamSubgraphs: true`，这与使用 Python graph 时的要求相同。
+- **首次发布**：`@langchain/langgraph` 1.6.0。
+
+## LangChain
+
+### middleware 的模型调用不再出现在 messages 和 events stream 中
+
+[`SummarizationMiddleware`](/oss/python/langchain/middleware/built-in#summarization)、[`LLMToolSelectorMiddleware`](/oss/python/langchain/middleware/built-in#llm-tool-selector) 和 [`LLMToolEmulator`](/oss/python/langchain/middleware/built-in#llm-tool-emulator) 会各自调用模型来编写摘要、选择 tool 或模拟 tool 结果。这些调用现在会被标记为 [`nostream`](/oss/python/langgraph/streaming#omit-messages-from-the-stream)，因此其 token 不再像 agent 自己写的那样出现在 `stream_mode="messages"` 中。Agent Server 现在还会将标记为 `nostream` 的 run 排除在 `events` stream mode 之外，正如 `messages` 模式此前的做法。对于 JS graph，它会对 `langsmith:nostream` 执行同样的处理。这些调用仍会出现在 LangSmith trace 中；直接调用 `astream_events` 时，也会出现在其中。
+
+- **谁会注意到**：曾显示这些 token 的 chat UI，以及从 stream 中读取这些 token 的应用，例如用于显示正在进行的摘要步骤。在 Agent Server 上，流式输出 `events` 的应用也不再看到自己发起、标记为 `nostream` 的调用。自 `langchain` npm 包 1.5.6 起，LangChain.js 已将这些调用排除在 `messages` stream 之外。从 `@langchain/langgraph-cli` 1.8.0 起，JS 开发服务器会将这些调用排除在 `events` stream mode 之外。
+- **首次发布**：`messages` stream mode 为 `langchain` 1.4.10，`events` stream mode 为 Agent Server v0.18.0。
+
+## JS 开发服务器
+
+### 繁忙 thread 上的 run 会在队列中等待
+
+在使用 `npx @langchain/langgraph-cli dev` 启动的 JS 开发服务器上，在繁忙 thread 上创建的 run 现在会在队列中等待。这适用于请求未设置 `multitask_strategy` 的情况，并与 Agent Server 上 [`enqueue`](/langsmith/double-texting#enqueue-default) 的默认行为一致。此前，服务器会以 422 响应拒绝该 run。
+
+- **谁会注意到**：在 thread 仍在运行另一个 run 时创建 run 的本地应用和测试。要保留旧行为，请将 `multitask_strategy` 设为 `reject`。
+- **首次发布**：`@langchain/langgraph-cli` 1.5.7，它运行 `@langchain/langgraph-api` 1.5.7。
+
+## 另请参阅
+
+- [Streaming API](/langsmith/streaming)
+- [Agent Server 更新日志](/langsmith/agent-server-changelog)
+- [LangGraph 流式输出](/oss/python/langgraph/streaming)
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/streaming-behavior-changes.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>

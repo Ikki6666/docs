@@ -26,9 +26,9 @@ import UseStreamTypeInference from '/snippets/python/oss/use-stream-type-inferen
 
 <UseStreamTypeInference />
 
-<CodeGroup>
-```tsx React
+```tsx
 import { useStream } from "@langchain/react";
+import { AIMessage } from "langchain";
 
 const AGENT_URL = "http://localhost:2024";
 
@@ -40,79 +40,17 @@ export function Chat() {
 
   return (
     <div>
-      {stream.messages.map((msg) => (
-        <Message key={msg.id} message={msg} toolCalls={stream.toolCalls} />
-      ))}
+      {stream.messages.map((msg) =>
+        AIMessage.isInstance(msg) ? (
+          <Message key={msg.id} message={msg} toolCalls={stream.toolCalls} />
+        ) : (
+          <p key={msg.id}>{msg.text}</p>
+        ),
+      )}
     </div>
   );
 }
 ```
-
-```vue Vue
-<script setup lang="ts">
-import { useStream } from "@langchain/vue";
-
-const AGENT_URL = "http://localhost:2024";
-
-const stream = useStream<typeof myAgent>({
-  apiUrl: AGENT_URL,
-  assistantId: "tool_calling",
-});
-</script>
-
-<template>
-  <div>
-    <Message
-      v-for="msg in stream.messages.value"
-      :key="msg.id"
-      :message="msg"
-      :tool-calls="stream.toolCalls.value"
-    />
-  </div>
-</template>
-```
-
-```svelte Svelte
-<script lang="ts">
-  import { useStream } from "@langchain/svelte";
-
-  const AGENT_URL = "http://localhost:2024";
-
-  const stream = useStream<typeof myAgent>({
-    apiUrl: AGENT_URL,
-    assistantId: "tool_calling",
-  });
-</script>
-
-<div>
-  {#each stream.messages as msg (msg.id)}
-    <Message message={msg} toolCalls={stream.toolCalls} />
-  {/each}
-</div>
-```
-
-```ts Angular
-import { Component } from "@angular/core";
-import { injectStream } from "@langchain/angular";
-
-const AGENT_URL = "http://localhost:2024";
-
-@Component({
-  selector: "app-chat",
-  template: `
-    @for (msg of stream.messages(); track msg.id) {
-      <app-message [message]="msg" [toolCalls]="stream.toolCalls()" />
-    }
-  `,
-})
-export class ChatComponent {
-  stream = injectStream<typeof myAgent>({
-    apiUrl: AGENT_URL,
-    assistantId: "tool_calling",
-  });
-}
-```
-</CodeGroup>
 
 ## `AssembledToolCall` 类型
 
@@ -131,7 +69,7 @@ interface AssembledToolCall<
   input: TInput;
   args: TInput;
   output: TOutput | null;
-  status: "running" | "finished" | "error";
+  status: "running" | "finished" | "error" | "incomplete";
   error: string | undefined;
 }
 ```
@@ -145,8 +83,10 @@ interface AssembledToolCall<
 | `input` | 智能体传给工具的结构化参数 |
 | `args` | `input` 的别名，与消息级工具调用保持一致 |
 | `output` | 工具成功执行后的输出，执行中或出错后为 `null` |
-| `status` | 生命周期状态：`"running"`、`"finished"` 或 `"error"` |
+| `status` | 生命周期状态：`"running"`、`"finished"`、`"error"` 或 `"incomplete"` |
 | `error` | 工具调用失败时的错误详情 |
+
+当一次调用没有结果，且没有任何运行正在流式传输该结果时，该调用为 `"incomplete"`：运行已停止、失败，或正在等待 interrupt。检查 `stream.interrupt`，可以区分正在等待批准的调用与运行已结束的调用。恢复该调用的运行会使其重新变为 `"running"`。
 
 ## 按消息过滤工具调用
 
@@ -177,7 +117,7 @@ function Message({
 
 ## 构建专用工具卡片
 
-不要直接把原始 JSON 倾倒出来，而是为每个工具构建专门的 UI 组件。用 `name` 选择对应的卡片：
+不要直接把原始 JSON 倾倒出来，而是为每个工具构建专门的 UI 组件。用 `name` 选择对应的卡片。`input` 和 `output` 的类型是 `unknown`，因此需要将它们转换为卡片期望的类型：
 
 ```tsx
 function ToolCard({ toolCall }: { toolCall: AssembledToolCall }) {
@@ -189,9 +129,18 @@ function ToolCard({ toolCall }: { toolCall: AssembledToolCall }) {
     return <ErrorCard name={toolCall.name} error={toolCall.error} />;
   }
 
+  if (toolCall.status === "incomplete") {
+    return <IncompleteCard name={toolCall.name} />;
+  }
+
   switch (toolCall.name) {
     case "get_weather":
-      return <WeatherCard input={toolCall.input} output={toolCall.output} />;
+      return (
+        <WeatherCard
+          input={toolCall.input as WeatherInput}
+          output={toolCall.output as WeatherOutput}
+        />
+      );
     case "calculator":
       return (
         <CalculatorCard input={toolCall.input} output={toolCall.output} />
@@ -207,12 +156,15 @@ function ToolCard({ toolCall }: { toolCall: AssembledToolCall }) {
 ### 天气卡片示例
 
 ```tsx
+type WeatherInput = { location: string };
+type WeatherOutput = { temperature: number; condition: string };
+
 function WeatherCard({
   input,
   output,
 }: {
-  input: { location: string };
-  output: { temperature: number; condition: string };
+  input: WeatherInput;
+  output: WeatherOutput;
 }) {
   return (
     <div className="rounded-lg border p-4">
@@ -317,7 +269,7 @@ function ToolCallList({ toolCalls }: { toolCalls: AssembledToolCall[] }) {
 
 构建工具调用 UI 时，请遵循以下建议：
 
-- **始终处理三种状态**：`running`、`finished` 和 `error`。用户不应看到空白卡片。
+- **始终处理四种状态**：`running`、`finished`、`error` 和 `incomplete`。用户不应看到空白卡片。
 - **安全验证结果**。在你针对某个特定卡片收窄类型之前，工具输出都应视为 `unknown`。
 - **提供通用回退**。并不是每个工具都需要专属卡片。对未知工具名称，渲染一个可折叠的 JSON 视图即可。
 - **在加载期间展示工具名称和参数**。用户想知道智能体在做什么，即使结果还没回来。

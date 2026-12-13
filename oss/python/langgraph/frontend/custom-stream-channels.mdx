@@ -1,109 +1,109 @@
 ---
 title: 自定义流通道
-description: 将自定义服务器端数据流式传输到前端，并通过 useExtension 和 useChannel 读取
+description: 将自定义服务器端数据流式传输到前端，并通过 useChannel 和 useChannelEffect 读取
 ---
 
-LangGraph 智能体流式传输的不只是消息和工具调用。服务器端的 **stream transformer** 可以在协议流向客户端时检查或重写协议，并把自己的结构化数据发布到一个命名的 **custom channel** 上。前端通过两个 selector 读取该通道：[`useExtension`](https://reference.langchain.com/javascript/langchain-react/useExtension) 用于获取最新载荷，[`useChannel`](https://reference.langchain.com/javascript/langchain-react/useChannel) 则是一个原始事件的逃生口。
+LangGraph 智能体流式传输的不只是消息和工具调用。节点或工具可以使用图的 stream writer 写入自己的结构化数据，这些数据会通过 `custom` 流模式进行流式传输。前端通过两个 selector hook 读取这些事件：[`useChannel`](https://reference.langchain.com/javascript/langchain-react/useChannel) 会保留一个事件缓冲区用于渲染，`useChannelEffect` 则会为每个事件调用一个函数。
 
-下面的示例展示了一个客户支持智能体，它的 transformer 会在每个事件到达浏览器之前移除 PII（邮箱、电话号码、SSN、卡号、IP），并在 `redaction-stats` 通道上发布实时的脱敏计数。侧边栏会实时渲染这些计数。
+下面的示例展示了一个客户支持智能体，它的工具会在返回结果之前从结果中移除 PII（邮箱、电话号码、SSN、卡号、IP 地址），因此模型和浏览器都看不到这些信息。每个工具会把它移除的内容写入自定义流，侧边栏则实时渲染累计计数。
 
 import { PatternEmbed } from "/snippets/pattern-embed.jsx"
 import UseStreamTypeInference from '/snippets/python/oss/use-stream-type-inference.mdx';
 
 <PatternEmbed pattern="custom-stream-channel" />
 
-## 自定义通道如何工作
+## 自定义数据如何流动
 
-一个自定义通道有两端。服务器端的 [`StreamTransformer`](https://reference.langchain.com/python/langgraph/stream/_types/StreamTransformer) 会打开一个命名的 [`StreamChannel`](https://reference.langchain.com/python/langgraph/stream/stream_channel/StreamChannel) 并把 payload 推送到其中。客户端的 selector 会订阅匹配的 `custom:<name>` 通道，并把这些 payload 暴露为响应式状态。
+自定义数据有两端。在服务器端，节点或工具可以把任何可 JSON 序列化的值传给图的 stream writer。在客户端，`useChannel` 和 `useChannelEffect` 会在 `custom` 通道上把每个值作为事件接收。有关 stream writer 的更多信息，请参阅[自定义数据](/oss/python/langgraph/streaming#custom-data)。
 
-transformer 的 `process` 方法会在每个协议事件上运行。它可以原地修改事件（这里会从 `messages`、`tools` 和 `values` 数据中清理 PII），并在有内容可报告时推送 side-channel 更新。
+在示例中，`redact` 辅助函数会清理工具的结果，并写入它移除的内容：
 
-客户端 selector（`useExtension`、`useChannel`）随 v1 前端 SDK 包一起提供（`@langchain/react`、`@langchain/vue`、`@langchain/svelte`、`@langchain/angular`）。
+```python
+import re
+import time
+
+from langchain.agents import create_agent
+from langchain.tools import tool
+from langgraph.config import get_stream_writer
+
+PII_RULES = (
+    (
+        "email",
+        re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b"),
+        r"[REDACTED_EMAIL]@\1",
+    ),
+    ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
+    # Phone, card, and IP address rules follow the same shape.
+)
+
+CUSTOMERS = {
+    "CUST-1042": "Jordan Ellis\nEmail: jordan.ellis@acme-retail.io\nSSN: 521-44-8821",
+}
+
+
+def redact(tool_name: str, text: str) -> str:
+    delta: dict[str, int] = {}
+    for pii_type, pattern, replacement in PII_RULES:
+        text, found = pattern.subn(replacement, text)
+        if found:
+            delta[pii_type] = found
+    if delta:
+        get_stream_writer()(
+            {
+                "kind": "redaction-stats",
+                "tool": tool_name,
+                "at": int(time.time() * 1000),
+                "delta": delta,
+            }
+        )
+    return text
+
+
+@tool
+async def lookup_customer(customer_id: str) -> dict:
+    """Fetch a customer profile by ID (contact, billing card, SSN, IP)."""
+    record = CUSTOMERS.get(customer_id.upper(), "")
+    return {"customer_id": customer_id, "record": redact("lookup_customer", record)}
+
+
+agent = create_agent(
+    model="anthropic:claude-haiku-4-5",
+    tools=[lookup_customer],
+)
+```
 
 <Note>
-Stream transformers 和 `StreamChannel` 需要 `langgraph>=1.2`。
+在 Python 3.11 之前的异步代码中，`get_stream_writer()` 无法工作。有关变通方法，请参阅[自定义数据](/oss/python/langgraph/streaming#custom-data)。
 </Note>
 
 
 
 
 
-```python
-import time
+预览中的智能体还有三个工具，分别用于账单历史、支持工单和同一邮箱域名下的账户。每个工具都以相同的方式清理其结果。
 
-from langgraph.stream import ProtocolEvent, StreamChannel, StreamTransformer
-
-
-class RedactionStatsTransformer(StreamTransformer):
-    def __init__(self, scope: tuple[str, ...] = ()) -> None:
-        super().__init__(scope)
-        # 打开一个名为 "redaction-stats" 的通道。
-        self.redaction_stats = StreamChannel("redaction-stats")
-        self.counts = empty_counts()
-
-    def init(self) -> dict[str, StreamChannel]:
-        return {"redactionStats": self.redaction_stats}
-
-    def process(self, event: ProtocolEvent) -> bool:
-        # 原地清理 event["params"]["data"]，并统计命中的内容。
-        delta = redact_in_place(event, self.counts)
-        if delta:
-            # 在通道上发布 payload。
-            self.redaction_stats.push(
-                {
-                    "kind": "update",
-                    "at": int(time.time() * 1000),
-                    "delta": delta,
-                    "counts": dict(self.counts),
-                    "total": sum(self.counts.values()),
-                }
-            )
-        return True  # 保留（已清理后的）事件继续流向下游。
-
-
-def create_redaction_stats_transformer() -> RedactionStatsTransformer:
-    return RedactionStatsTransformer()
-```
-
-在构建智能体时附加这个 transformer：
-
-```python
-from langchain.agents import create_agent
-
-agent = create_agent(
-    model="anthropic:claude-haiku-4-5",
-    tools=[...],
-    transformers=[create_redaction_stats_transformer],
-)
-```
-
-
-
-
-
-payload 的类型由 transformer 推送的内容决定。下面的客户端示例使用的是这个结构：
+payload 就是工具写入的任何内容。下面的客户端示例读取这个结构：
 
 ```ts
 type PiiType = "email" | "phone" | "ssn" | "credit_card" | "ip_address";
 
 type RedactionStatsEvent = {
-  kind: "update";
+  kind: "redaction-stats";
+  tool: string;
   at: number;
   delta: Partial<Record<PiiType, number>>;
-  counts: Record<PiiType, number>;
-  total: number;
 };
 ```
 
 ## 设置 `useStream`
 
-像平常一样接好 [`useStream`](https://reference.langchain.com/javascript/langchain-react/index/useStream)。自定义通道 selector 会使用这里返回的同一个 `stream` handle。
+像平常一样接好 [`useStream`](https://reference.langchain.com/javascript/langchain-react/index/useStream)，并在同一个组件中调用通道 hooks。通道 hook 会接收从挂载时开始的事件，因此与 `useStream` 并列的 hook 会从每次运行的开头看到事件。
 
 <UseStreamTypeInference />
 
-<CodeGroup>
-```tsx React
-import { useStream } from "@langchain/react";
+```tsx
+import { useMemo, useState } from "react";
+import { useChannel, useChannelEffect, useStream } from "@langchain/react";
 
 const AGENT_URL = "http://localhost:2024";
 
@@ -113,186 +113,106 @@ export function RedactionChat() {
     assistantId: "custom_stream_channel",
   });
 
-  return <RedactionStatsPanel stream={stream} />;
+  const customEvents = useChannel(stream, ["custom"]);
+  const statsEvents = useMemo(
+    () => customEvents.flatMap((event) => redactionStatsOf(event) ?? []),
+    [customEvents],
+  );
+
+  const [latest, setLatest] = useState<RedactionStatsEvent>();
+  useChannelEffect(stream, ["custom"], {
+    onEvent: (event) => {
+      const stats = redactionStatsOf(event);
+      if (stats) setLatest(stats);
+    },
+  });
+
+  return <RedactionStatsPanel events={statsEvents} latest={latest} />;
 }
 ```
 
-```vue Vue
-<script setup lang="ts">
-import { useStream } from "@langchain/vue";
+## 使用 `useChannel` 缓冲事件
 
-const AGENT_URL = "http://localhost:2024";
+`useChannel(stream, channels)` 返回从 hook 挂载以来 `channels` 中的事件，按从旧到新排序。当你渲染的是历史记录而不是单个值时，例如事件日志或审计轨迹，就可以使用它。
 
-const stream = useStream<typeof myAgent>({
-  apiUrl: AGENT_URL,
-  assistantId: "custom_stream_channel",
-});
-</script>
-
-<template>
-  <RedactionStatsPanel :stream="stream" />
-</template>
-```
-
-```svelte Svelte
-<script lang="ts">
-  import { useStream } from "@langchain/svelte";
-
-  const AGENT_URL = "http://localhost:2024";
-
-  const stream = useStream<typeof myAgent>({
-    apiUrl: AGENT_URL,
-    assistantId: "custom_stream_channel",
-  });
-</script>
-
-<RedactionStatsPanel {stream} />
-```
-
-```ts Angular
-import { Component } from "@angular/core";
-import { injectStream } from "@langchain/angular";
-
-const AGENT_URL = "http://localhost:2024";
-
-@Component({
-  selector: "app-redaction-chat",
-  template: `<app-redaction-stats-panel [stream]="stream" />`,
-})
-export class RedactionChatComponent {
-  stream = injectStream<typeof myAgent>({
-    apiUrl: AGENT_URL,
-    assistantId: "custom_stream_channel",
-  });
-}
-```
-</CodeGroup>
-
-## 使用 `useExtension` 读取最新 payload
-
-`useExtension` 会订阅一个 `custom:<name>` 通道，并返回 transformer 推送的最近 payload，已经解包并带有类型信息。当前 UI 只需要最新值时，这是最合适的选择，例如实时计数器、进度百分比或状态徽标。
-
-传入裸通道名（`"redaction-stats"`），不要带 `custom:` 前缀：
-
-<CodeGroup>
-```tsx React
-import { useExtension } from "@langchain/react";
-
-const latest = useExtension<RedactionStatsEvent>(stream, "redaction-stats");
-// latest?.total, latest?.counts.email, latest?.delta
-```
-
-```vue Vue
-import { useExtension } from "@langchain/vue";
-
-const latest = useExtension<RedactionStatsEvent>(stream, "redaction-stats");
-// latest.value?.total
-```
-
-```svelte Svelte
-import { useExtension } from "@langchain/svelte";
-
-const latest = useExtension<RedactionStatsEvent>(stream, "redaction-stats");
-// latest?.total
-```
-
-```ts Angular
-import { injectExtension } from "@langchain/angular";
-
-const latest = injectExtension<RedactionStatsEvent>(stream, "redaction-stats");
-// latest()?.total
-```
-</CodeGroup>
-
-返回值遵循各自框架的响应式模型：React 和 Svelte 中是普通值，Vue 中是 `Ref`（`latest.value`），Angular 中是 signal（`latest()`）。在第一个 payload 到达之前，该值为 `undefined`。
-
-可选的第三个 `target` 参数用于限定到某个 namespace，方式与 `useMessages(stream, node)` 将消息限定到已发现的图节点相同。有关命名空间定位，请参阅 [Graph execution](/oss/python/langgraph/frontend/graph-execution)。
-
-## 使用 `useChannel` 缓冲原始事件
-
-`useChannel` 是原始事件的逃生口。它会订阅一个或多个通道，并返回底层 protocol events 的有界缓冲区，而不是单个解包后的值。当你需要历史记录而不是最新值时，例如事件日志或审计轨迹，或者需要某个更高层 selector 没有覆盖的通道时，可以使用它。
-
-传入完整通道 ID（`"custom:redaction-stats"`）：
-
-<CodeGroup>
-```tsx React
-import { useChannel } from "@langchain/react";
-
-const rawEvents = useChannel(stream, ["custom:redaction-stats"]);
-```
-
-```vue Vue
-import { useChannel } from "@langchain/vue";
-
-const rawEvents = useChannel(stream, ["custom:redaction-stats"]);
-// rawEvents.value
-```
-
-```svelte Svelte
-import { useChannel } from "@langchain/svelte";
-
-const rawEvents = useChannel(stream, ["custom:redaction-stats"]);
-```
-
-```ts Angular
-import { injectChannel } from "@langchain/angular";
-
-const rawEvents = injectChannel(stream, ["custom:redaction-stats"]);
-// rawEvents()
-```
-</CodeGroup>
-
-每个条目都是一条原始 protocol event，所以 payload 位于 `event.params.data` 下。你需要自己解包：
+每个事件的结构为 `{ method, params: { namespace, timestamp, data } }`。在 `custom` 通道上，`params.data` 为 `{ payload }`，其中 `payload` 是工具写入的值。你需要自行解包：
 
 ```ts
-function parseRedactionStatsEvents(rawEvents: Event[]): RedactionStatsEvent[] {
-  const out: RedactionStatsEvent[] = [];
-  for (const event of rawEvents) {
-    const data = event.params?.data;
-    const payload = data?.payload ?? data;
-    if (payload?.kind === "update") out.push(payload);
-  }
-  return out;
+import type { Event } from "@langchain/react";
+
+function redactionStatsOf(event: Event): RedactionStatsEvent | undefined {
+  if (event.method !== "custom") return undefined;
+  const payload = event.params.data.payload as Partial<RedactionStatsEvent> | null;
+  return payload?.kind === "redaction-stats"
+    ? (payload as RedactionStatsEvent)
+    : undefined;
 }
 ```
 
-使用 options 参数来控制缓冲区：
+该缓冲区会跨线程的多次运行保留事件。当流切换到另一个线程时，缓冲区会丢弃这些事件；页面加载时缓冲区为空，因为在 hook 挂载之前写入的事件不会被重放。要限制缓冲区大小，请在 options 参数中传入 `bufferSize`：
 
 ```ts
-const rawEvents = useChannel(
+const customEvents = useChannel(
   stream,
-  ["custom:redaction-stats"],
-  undefined, // target namespace
-  { bufferSize: 200, replay: true },
+  ["custom"],
+  undefined, // target: the main conversation
+  { bufferSize: 200 },
 );
 ```
 
 | 选项 | 默认值 | 作用 |
 | --- | --- | --- |
-| `bufferSize` | `"default"` | 缓冲事件的最大数量。超过上限后，旧事件会被丢弃。 |
-| `replay` | `true` | selector 挂载时，重放通道中已经见过的事件，而不是只看实时事件。 |
+| `bufferSize` | `4096` | 缓冲事件的最大数量。达到上限后，最旧的事件会被丢弃。 |
+
+hook 会接收其 target 所在 namespace 的事件。要读取子图或子智能体写入的内容，请把它的发现快照作为 target 传入。有关 namespace 定位，请参阅 [Graph execution](/oss/python/langgraph/frontend/graph-execution)。
+
+## 使用 `useChannelEffect` 对每个事件做出反应
+
+`useChannelEffect` 会为每个事件调用一次 `onEvent`，并且它本身不会重新渲染组件。可以用它只在 state 中保留最新 payload，或用于分析、日志记录等副作用：
+
+```tsx
+import { useState } from "react";
+import { useChannelEffect } from "@langchain/react";
+
+const [latest, setLatest] = useState<RedactionStatsEvent>();
+
+useChannelEffect(stream, ["custom"], {
+  onEvent: (event) => {
+    const stats = redactionStatsOf(event);
+    if (stats) setLatest(stats);
+  },
+});
+```
+
+| 选项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `onEvent` | | 必填。从 hook 挂载时开始，每个事件都会调用。 |
+| `onError` | | 当 `onEvent` 抛出错误时调用。未提供时，错误会被记录到日志。 |
+| `target` | 主对话 | 子智能体、子图或 namespace。 |
+| `enabled` | `true` | 设为 `false` 可暂停投递。 |
+
+该 hook 会从最新一次渲染中读取 `onEvent` 和 `onError`，因此内联函数没有问题，也不会重新订阅。
+
+## 在 `useChannel` 和 `useChannelEffect` 之间选择
+
+两者都读取同一个 `custom` 通道，但提供的内容不同：
+
+| | `useChannel` | `useChannelEffect` |
+| --- | --- | --- |
+| **返回** | 缓冲的事件（`Event[]`） | 无。它会为每个事件调用 `onEvent`。 |
+| **重新渲染** | 每个事件都会触发 | 仅当 `onEvent` 设置 state 时 |
+| **适用场景** | 你渲染历史记录，例如日志 | 你保留最新值，或把事件发送到其他地方 |
+| **选项** | `bufferSize` | `onEvent`、`onError`、`target`、`enabled` |
+
+预览中使用的一个常见模式会在同一个通道上组合两者：`useChannel` 支撑一个滚动事件日志，记录线程中的每次更新，而 `useChannelEffect` 保留最新事件用于实时摘要。
 
 <Note>
-常见场景优先使用更高层的 selector（`useExtension`、`useMessages`、`useToolCalls`、`useValues`）。它们返回类型化、已解包的值，只跟踪你实际渲染的内容。只有当你明确需要原始事件流时，才使用 `useChannel`。
+对于消息、工具调用和状态值，优先使用 `useMessages`、`useToolCalls` 和 `useValues`。它们返回类型化、已组装的值。对于仅以原始事件形式到达的数据，请使用通道 hooks。
 </Note>
-
-## 在 `useExtension` 和 `useChannel` 之间选择
-
-两者都读取同一个自定义通道，但返回内容不同：
-
-| | `useExtension` | `useChannel` |
-| --- | --- | --- |
-| **返回** | 最新 payload（`T \| undefined`） | 有界缓冲的原始事件（`Event[]`） |
-| **形态** | 已解包、类型化的 payload | 原始 protocol events；需要自己解包 `event.params.data` |
-| **订阅方式** | 通道名（`"redaction-stats"`） | 完整通道 ID（`["custom:redaction-stats"]`） |
-| **适用场景** | 你需要当前值 | 你需要历史、日志或多个通道 |
-| **选项** | — | `bufferSize`、`replay` |
-
-一个常见模式是在同一个通道上同时使用两者：`useExtension` 驱动实时摘要（当前总数），`useChannel` 则支撑一个滚动事件日志，显示线程中的每次更新。
 
 ## 使用场景
 
-Custom channel 适用于任何不能直接映射到消息、工具调用或 graph state 的服务器端信号：
+自定义流数据适用于任何无法直接映射到消息、工具调用或 graph state 的服务器端信号：
 
 - **合规和脱敏统计**：例如上面示例中的已清理 PII 计数、被阻止内容或策略命中。
 - **进度报告**：长时间运行的工具发出的完成百分比或步骤标签。
@@ -302,8 +222,9 @@ Custom channel 适用于任何不能直接映射到消息、工具调用或 grap
 
 ## 相关内容
 
-- [概览](/oss/python/langgraph/frontend/overview) - LangGraph 前端 stream API 和架构。
-- [Graph execution](/oss/python/langgraph/frontend/graph-execution) - 面向多节点流程的 namespace 作用域 selector。
+- [概览](/oss/python/langgraph/frontend/overview)：LangGraph 前端 stream API 和架构。
+- [Graph execution](/oss/python/langgraph/frontend/graph-execution)：面向多节点流程的 namespace 作用域 selector。
+- [Streaming](/oss/python/langgraph/streaming#custom-data)：从节点和工具写入自定义数据。
 
 ---
 
