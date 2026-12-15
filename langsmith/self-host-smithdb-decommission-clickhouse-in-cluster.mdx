@@ -1,0 +1,195 @@
+---
+title: 退役集群内 ClickHouse
+sidebarTitle: 集群内 ClickHouse
+description: 备份、禁用并移除 LangSmith Helm chart 运行的 ClickHouse StatefulSet，并在需要时回滚。
+---
+
+本指南移除 LangSmith Helm chart 在你的集群中运行的 ClickHouse StatefulSet。对于 LangSmith 托管或自管外部 ClickHouse，请参阅[识别你的 ClickHouse 部署](/langsmith/self-host-smithdb-decommission-clickhouse#identify-your-clickhouse-deployment)。
+
+在开始 [Step 4](#step-4-find-the-clickhouse-resources) 之前，请确保已完成《退役 ClickHouse》中的 [Step 1 到 Step 3](/langsmith/self-host-smithdb-decommission-clickhouse#prepare-every-deployment)。**Settings** > **Infrastructure** > **Instance** 的 **ClickHouse** 部分必须显示 **Safe to turn off**。请先在 staging 安装上应用每项更改，然后再应用到生产环境。
+
+## Step 4. 查找 ClickHouse 资源 {#step-4-find-the-clickhouse-resources}
+
+列出 release namespace 中的 ClickHouse Secret 和 PVC：
+
+```bash
+kubectl get secret,pvc -n NAMESPACE | grep clickhouse
+```
+
+记录这两个名称。以下步骤将它们用作占位符：
+
+- **`CLICKHOUSE_SECRET_NAME`**：包含 ClickHouse 凭据的 Secret，例如 `langsmith-clickhouse`。
+- **`CLICKHOUSE_PVC_NAME`**：保存 ClickHouse 数据的 PVC，例如 `data-langsmith-clickhouse-0`。
+
+除非你提供自己的 Secret，否则 chart 会创建 ClickHouse Secret。如果你在 Helm values 中设置了 `clickhouse.external.existingSecretName`，即使对于集群内 ClickHouse，chart 也会使用该 Secret。在这种情况下，请将该名称用作 `CLICKHOUSE_SECRET_NAME`。
+
+## Step 5. 备份凭据和数据 {#step-5-back-up-the-credentials-and-data}
+
+<Warning>
+禁用 ClickHouse 会删除 chart 管理的 StatefulSet、Service、ConfigMap 和凭据 Secret。没有本步骤的备份，你将无法回滚。
+</Warning>
+
+仅当 chart 创建了凭据 Secret 时，chart 才会删除它。如果你通过 `clickhouse.external.existingSecretName` 或 `clickhouse.disableSecretCreation` 提供自己的 Secret，它会保留在原位，但仍请备份它，以防在回滚窗口期间被更改或移除。
+
+1. 导出凭据 Secret。该命令会移除会阻止恢复 Secret 的字段，并保留 Helm 在回滚期间用于接管该 Secret 的 labels 和 annotations。请安全存储该文件，因为它包含 ClickHouse 密码：
+
+    ```bash
+    kubectl get secret CLICKHOUSE_SECRET_NAME -n NAMESPACE -o json \
+      | jq 'del(.metadata.resourceVersion, .metadata.uid, .metadata.creationTimestamp, .metadata.managedFields)' \
+      > clickhouse-secret.json
+    ```
+
+1. 使用你的云提供方的卷快照工具为 `CLICKHOUSE_PVC_NAME` 创建快照。请在 [Step 6](#step-6-disable-clickhouse) 之前立即创建快照，因为 ClickHouse 会一直接收写入直到那时。
+1. 等待你的提供方报告快照已就绪。在就绪之前，不要继续。
+
+## Step 6. 禁用 ClickHouse {#step-6-disable-clickhouse}
+
+在 Helm values 中，将 `clickhouse.enabled` 设置为 `false`，并保持 SmithDB 设置不变：
+
+```yaml
+clickhouse:
+  enabled: false
+smithdb:
+  enabled: true
+  langsmith:
+    ingestion:
+      enabled: true
+    query:
+      enabled: true
+    migration:
+      enabled: false
+```
+
+应用 release。chart 会删除 ClickHouse StatefulSet、Service、ConfigMap 和 chart 管理的凭据 Secret。如果 SmithDB 摄取或查询已关闭，chart 会拒绝渲染，因为 LangSmith 至少需要一个用于各项的后端。
+
+当 `clickhouse.statefulSet.persistentVolumeClaimRetentionPolicy` 为空时（默认情况），Kubernetes 会保留 `CLICKHOUSE_PVC_NAME`。`whenDeleted: Delete` 策略会随 StatefulSet 一起删除它。如果你使用 Argo CD 并启用自动 pruning，请在应用前审阅同步计划，确保 `CLICKHOUSE_PVC_NAME` 未被标记为待 pruning。
+
+## Step 7. 验证移除 {#step-7-verify-the-removal}
+
+1. 确认 LangSmith 不再使用 ClickHouse：
+
+    ```bash
+    curl -s https://LANGSMITH_HOST/api/v1/info | jq '.instance_flags | {ch_query_enabled, ch_ingestion_enabled, sdb_query_enabled, sdb_ingestion_enabled}'
+    ```
+
+    输出必须与以下内容匹配：
+
+    ```json
+    {
+      "ch_query_enabled": false,
+      "ch_ingestion_enabled": false,
+      "sdb_query_enabled": true,
+      "sdb_ingestion_enabled": true
+    }
+    ```
+
+1. 确认没有 ClickHouse pods 运行，并且 PVC 仍然存在：
+
+    ```bash
+    kubectl get pods -n NAMESPACE | grep clickhouse
+    kubectl get pvc CLICKHOUSE_PVC_NAME -n NAMESPACE
+    ```
+
+    第一条命令不列出任何 pods。第二条命令列出 `CLICKHOUSE_PVC_NAME`。如果 PVC 缺失，请保留快照：它是 ClickHouse 数据的唯一副本。
+
+1. 确认新 traces 出现在 LangSmith UI 中。
+
+## Step 8. 删除 ClickHouse 数据 {#step-8-delete-the-clickhouse-data}
+
+<Warning>
+此步骤会**永久**删除 ClickHouse 数据。之后你将无法回滚。
+</Warning>
+
+在[回滚窗口](/langsmith/self-host-smithdb-decommission-clickhouse#before-you-begin)结束后，删除 `CLICKHOUSE_PVC_NAME`、其快照和 `clickhouse-secret.json`：
+
+```bash
+kubectl delete pvc CLICKHOUSE_PVC_NAME -n NAMESPACE
+```
+
+然后，从 `commonEnv` 中移除 `CLICKHOUSE_QUERY_ENABLED` 条目并应用 release。禁用 ClickHouse 后，chart 会将其设置为 `false`。
+
+## 回滚 {#roll-back}
+
+在完成 [Step 8](#step-8-delete-the-clickhouse-data) 之前，你都可以回滚。回滚会重新启用 ClickHouse，但查询仍保留在 SmithDB 上。ClickHouse 禁用期间摄取的 traces 仅存在于 SmithDB 中。
+
+如果 `CLICKHOUSE_PVC_NAME` 已不存在，请先从快照恢复它，使用相同的名称和相同的 namespace。StatefulSet 按名称绑定 PVC。
+
+回滚会设置以下 Helm values。请保持 [Step 6](#step-6-disable-clickhouse) 中的 SmithDB 设置不变：
+
+```yaml
+clickhouse:
+  enabled: true
+```
+
+在 `commonEnv` 中保留 `CLICKHOUSE_QUERY_ENABLED` 条目，以便查询仍保留在 SmithDB 上。
+
+<Tabs>
+<Tab title="Plain Helm">
+
+Helm 会在创建 ClickHouse Secret 和 StatefulSet 之前运行 chart 的 pre-upgrade Jobs。这些 Jobs 需要该 Secret，而 ClickHouse migrations Job 还需要一个运行中的 ClickHouse。为绕过此问题，请手动恢复 Secret，并在一次升级中跳过 ClickHouse migrations：
+
+1. 恢复 Secret：
+
+    ```bash
+    kubectl apply --server-side --field-manager=helm --force-conflicts -f clickhouse-secret.json
+    ```
+
+    如果你提供自己的 ClickHouse Secret 且它仍然存在，请跳过此步骤。
+
+1. 使用回滚 values 和 `--set backend.clickhouseMigrations.enabled=false` 升级 release。
+1. 等待 ClickHouse pod 就绪。
+1. 再次仅使用回滚 values 升级 release。
+
+</Tab>
+<Tab title="Argo CD">
+
+1. 恢复 Secret：
+
+    ```bash
+    kubectl apply -f clickhouse-secret.json
+    ```
+
+    如果你提供自己的 ClickHouse Secret 且它仍然存在，请跳过此步骤。
+
+1. 提交回滚 values 并同步 application。
+
+</Tab>
+</Tabs>
+
+在最后一次升级或同步后，验证回滚：
+
+1. 在 10 分钟内确认 `ch-migrations` Job 已完成。chart 会在 Job 完成 10 分钟后删除它。如果错过了，请再次应用 release。
+
+    ```bash
+    kubectl get jobs -n NAMESPACE | grep ch-migrations
+    ```
+
+1. 确认 LangSmith 再次写入 ClickHouse，并且查询仍保留在 SmithDB 上：
+
+    ```bash
+    curl -s https://LANGSMITH_HOST/api/v1/info | jq '.instance_flags | {ch_query_enabled, ch_ingestion_enabled, sdb_query_enabled, sdb_ingestion_enabled}'
+    ```
+
+    输出必须与以下内容匹配：
+
+    ```json
+    {
+      "ch_query_enabled": false,
+      "ch_ingestion_enabled": true,
+      "sdb_query_enabled": true,
+      "sdb_ingestion_enabled": true
+    }
+    ```
+
+1. 确认新 traces 出现在 LangSmith UI 中。
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/self-host-smithdb-decommission-clickhouse-in-cluster.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>

@@ -1,0 +1,186 @@
+---
+title: 退役 LangSmith 托管的 ClickHouse
+sidebarTitle: LangSmith 托管的 ClickHouse
+description: 与 LangChain 支持团队一起退役 LangSmith 托管的 ClickHouse 服务，由其保留备份用于回滚并删除该服务。
+---
+
+LangChain 运行你的 [LangSmith 托管 ClickHouse](/langsmith/langsmith-managed-clickhouse) 服务，因此你需要与 LangChain 支持团队一起退役它。你无法自行完成：LangChain 会备份该服务、确认何时可以禁用，并在回滚窗口结束后删除它。对于集群内或自管外部 ClickHouse，请参阅[识别你的 ClickHouse 部署](/langsmith/self-host-smithdb-decommission-clickhouse#identify-your-clickhouse-deployment)。
+
+## 各自负责什么 {#who-does-what}
+
+| 步骤 | 你 | LangChain |
+|---|---|---|
+| [Step 1 到 Step 3](/langsmith/self-host-smithdb-decommission-clickhouse#prepare-every-deployment) | 停止 ClickHouse 读取，并等待 7 天无读取。 | 如果 **Instance** 页面和 [`get_clickhouse_reads.sh`](/langsmith/self-host-smithdb-decommission-clickhouse#step-3-wait-for-7-days-with-no-reads) 脚本都无法读取 ClickHouse 查询日志，则由 LangChain 在其一侧检查读取情况。 |
+| [Step 4](#step-4-contact-langchain-and-confirm-backups) | 提交 Support Portal 请求，商定计划和回滚窗口，并在禁用 ClickHouse 前等待 LangChain 确认。 | 审阅你的计划、确认计划安排，并确认最新备份存在且在整个回滚窗口内保留。 |
+| [Step 5](#step-5-move-the-credentials-into-your-own-secret) 到 [Step 7](#step-7-verify-the-removal) | 迁移凭据、禁用 ClickHouse 并验证。 | 无。 |
+| [Step 8](#step-8-delete-the-clickhouse-data) | 告知 LangChain 你不再需要 ClickHouse，然后删除凭据 Secret。 | 删除托管服务及其数据。 |
+| [回滚](#roll-back) | 恢复 Helm values。 | 确认数据完好，或从备份恢复。 |
+
+请先在 staging 安装上应用每项更改，然后再应用到生产环境。
+
+## Step 4. 联系 LangChain 并确认备份 {#step-4-contact-langchain-and-confirm-backups}
+
+通过 [Support Portal](https://support.langchain.com/) 提交请求，并与 LangChain 商定计划和[回滚窗口](/langsmith/self-host-smithdb-decommission-clickhouse#before-you-begin)。你可以在 [Step 3](/langsmith/self-host-smithdb-decommission-clickhouse#step-3-wait-for-7-days-with-no-reads) 的 7 天等待期间提交请求。
+
+当 Step 1 到 Step 3 完成，并且 **Settings** > **Infrastructure** > **Instance** 的 **ClickHouse** 部分显示 **Safe to turn off** 时，请通过请求告知 LangChain 你已准备好禁用 ClickHouse。LangChain 会每天为托管服务创建备份。
+
+在 LangChain 确认以下两项之前，不要继续：
+
+- 最新备份存在。
+- 备份在整个回滚窗口内保留。
+
+## Step 5. 将凭据迁移到你自己的 Secret {#step-5-move-the-credentials-into-your-own-secret}
+
+当你禁用 ClickHouse 时，chart 会删除其 ClickHouse 凭据 Secret，但仅当该 Secret 由 chart 创建时才如此。回滚需要在 Helm 重新创建 Secret 之前使用凭据，因此请将它们保存在你拥有的 Secret 中。如果你已通过 `clickhouse.external.existingSecretName` 或 `clickhouse.disableSecretCreation` 提供自己的 Secret，请跳过此步骤，并将该名称用作 `CLICKHOUSE_SECRET_NAME`。
+
+1. 查找 chart 管理的 Secret：
+
+    ```bash
+    kubectl get secret -n NAMESPACE | grep clickhouse
+    ```
+
+    将其名称记录为 `CHART_SECRET_NAME`，例如 `langsmith-clickhouse`。
+
+1. 将凭据复制到一个新 Secret 中，名称由你选择，在以下步骤中称为 `CLICKHOUSE_SECRET_NAME`：
+
+    ```bash
+    kubectl get secret CHART_SECRET_NAME -n NAMESPACE -o json \
+      | jq '{apiVersion, kind, type, data, metadata: {name: "CLICKHOUSE_SECRET_NAME", namespace: .metadata.namespace}}' \
+      | kubectl apply -f -
+    ```
+
+    该命令会复制所有 key 和 value，并移除 chart 的 labels 和 annotations。没有它们，Helm 不会将新 Secret 视为自己的资源，也不会在你禁用 ClickHouse 时删除它。
+
+1. 在 Helm values 中引用新 Secret 并应用 release：
+
+    ```yaml
+    clickhouse:
+      external:
+        existingSecretName: CLICKHOUSE_SECRET_NAME
+    ```
+
+1. 确认所有 LangSmith pods 正在运行，并且新 traces 出现在 LangSmith UI 中。
+
+更多信息请参阅[使用现有 secret](/langsmith/self-host-using-an-existing-secret)。
+
+## Step 6. 禁用 ClickHouse {#step-6-disable-clickhouse}
+
+按如下方式更改 Helm values：
+
+1. 将 `clickhouse.enabled` 和 `clickhouse.external.enabled` 设置为 `false`。如果 `clickhouse.external.enabled` 保持为 `true`，chart 会拒绝渲染。
+1. 保留 `clickhouse.external.existingSecretName`，以便回滚。
+1. 保持 SmithDB 设置不变：
+
+    ```yaml
+    clickhouse:
+      enabled: false
+      external:
+        enabled: false
+        existingSecretName: CLICKHOUSE_SECRET_NAME
+    smithdb:
+      enabled: true
+      langsmith:
+        ingestion:
+          enabled: true
+        query:
+          enabled: true
+        migration:
+          enabled: false
+    ```
+
+    应用 release。托管的 ClickHouse 服务及其数据不受影响。
+
+## Step 7. 验证移除 {#step-7-verify-the-removal}
+
+1. 确认 LangSmith 不再使用 ClickHouse：
+
+    ```bash
+    curl -s https://LANGSMITH_HOST/api/v1/info | jq '.instance_flags | {ch_query_enabled, ch_ingestion_enabled, sdb_query_enabled, sdb_ingestion_enabled}'
+    ```
+
+    输出必须与以下内容匹配：
+
+    ```json
+    {
+      "ch_query_enabled": false,
+      "ch_ingestion_enabled": false,
+      "sdb_query_enabled": true,
+      "sdb_ingestion_enabled": true
+    }
+    ```
+
+1. 确认凭据 Secret 仍然存在：
+
+    ```bash
+    kubectl get secret CLICKHOUSE_SECRET_NAME -n NAMESPACE
+    ```
+
+    该命令会列出 `CLICKHOUSE_SECRET_NAME`。如果它缺失，请通过 [Support Portal](https://support.langchain.com/) 联系 LangChain 获取凭据，并在继续前重新创建它，因为回滚需要它。
+
+1. 确认新 traces 出现在 LangSmith UI 中。
+
+## Step 8. 删除 ClickHouse 数据 {#step-8-delete-the-clickhouse-data}
+
+<Warning>
+此步骤会**永久**删除 ClickHouse 数据。之后你将无法回滚。
+</Warning>
+
+在回滚窗口结束后，通过 [Support Portal](https://support.langchain.com/) 告知 LangChain 你不再需要 ClickHouse。LangChain 会删除托管服务及其数据，并告知你是否还有任何备份。然后，删除 `CLICKHOUSE_SECRET_NAME` Secret。最后，从 `commonEnv` 中移除 `CLICKHOUSE_QUERY_ENABLED` 条目并应用 release。禁用 ClickHouse 后，chart 会将其设置为 `false`。
+
+## 回滚 {#roll-back}
+
+在 LangChain 于 [Step 8](#step-8-delete-the-clickhouse-data) 删除托管服务之前，你都可以回滚。回滚会重新启用 ClickHouse，但查询仍保留在 SmithDB 上。ClickHouse 禁用期间摄取的 traces 仅存在于 SmithDB 中。
+
+1. 确认凭据 Secret 仍然存在：
+
+    ```bash
+    kubectl get secret CLICKHOUSE_SECRET_NAME -n NAMESPACE
+    ```
+
+1. 通过 [Support Portal](https://support.langchain.com/) 联系 LangChain，确认托管 ClickHouse 数据完好，或从最新备份恢复。恢复操作会创建一个新的 ClickHouse 服务。如果其 host 或密码发生变化，请使用新值更新 `CLICKHOUSE_SECRET_NAME`，并确保你的集群可以通过其 IP access list 或 private endpoint 访问新服务。
+1. 设置以下 Helm values，保持 [Step 6](#step-6-disable-clickhouse) 中的 `existingSecretName` 和 SmithDB 设置不变，并应用 release：
+
+    ```yaml
+    clickhouse:
+      enabled: true
+      external:
+        enabled: true
+    ```
+
+    在 `commonEnv` 中保留 `CLICKHOUSE_QUERY_ENABLED` 条目，以便查询仍保留在 SmithDB 上。
+
+1. 在 10 分钟内确认 `ch-migrations` Job 已完成。chart 会在 Job 完成 10 分钟后删除它。如果错过了，请再次应用 release。
+
+    ```bash
+    kubectl get jobs -n NAMESPACE | grep ch-migrations
+    ```
+
+1. 确认 LangSmith 再次写入 ClickHouse，并且查询仍保留在 SmithDB 上：
+
+    ```bash
+    curl -s https://LANGSMITH_HOST/api/v1/info | jq '.instance_flags | {ch_query_enabled, ch_ingestion_enabled, sdb_query_enabled, sdb_ingestion_enabled}'
+    ```
+
+    输出必须与以下内容匹配：
+
+    ```json
+    {
+      "ch_query_enabled": false,
+      "ch_ingestion_enabled": true,
+      "sdb_query_enabled": true,
+      "sdb_ingestion_enabled": true
+    }
+    ```
+
+1. 确认新 traces 出现在 LangSmith UI 中。
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/self-host-smithdb-decommission-clickhouse-langsmith-managed.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>

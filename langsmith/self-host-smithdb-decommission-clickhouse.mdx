@@ -1,0 +1,152 @@
+---
+title: 退役 ClickHouse
+sidebarTitle: 退役 ClickHouse
+description: 在 SmithDB 处理所有 trace 摄取和查询后，从自托管 LangSmith 安装中移除 ClickHouse。
+---
+
+在完成[使用 SmithDB 安装 LangSmith 的 Step 6](/langsmith/self-host-smithdb-install#step-6-switch-queries-to-smithdb)后，请按照本指南操作。此时，LangSmith 使用 SmithDB 进行 trace 查询，同时仍将新 traces 写入 SmithDB 和 ClickHouse。本页介绍每个安装都需要的[准备工作](#prepare-every-deployment)。备份、移除和回滚步骤取决于 ClickHouse 的运行位置，因此[每种部署都有自己的页面](#identify-your-clickhouse-deployment)。
+
+<Note>
+如果本页有任何不清楚之处，或者你不确定安装是否已就绪，请在继续前通过 [Support Portal](https://support.langchain.com/) 联系 LangChain。
+</Note>
+
+在 [BYOC](/langsmith/byoc) 上，LangChain 运行 data plane，并为你退役 ClickHouse。请完成 [SDK 和 API 迁移](/langsmith/smithdb-sdk-migration)，然后通过 [Support Portal](https://support.langchain.com/) 联系 LangChain 规划迁移。
+
+## 退役的工作方式 {#how-decommissioning-works}
+
+退役分为四个阶段。每个阶段都比上一阶段更难撤销。本页的 [Step 1 到 Step 3](#step-1-confirm-the-run-start-time-backfill)涵盖前两个阶段。从 Step 4 开始，适用于你的 [ClickHouse 部署](#identify-your-clickhouse-deployment)的指南会涵盖最后两个阶段：
+
+1. **停止 ClickHouse 读取**：LangSmith 停止查询 ClickHouse，但 ClickHouse 继续运行并接收写入。要撤销此阶段，请移除一个环境变量。
+1. **等待 7 天无读取**：确认没有任何内容再读取 ClickHouse。
+1. **备份并禁用 ClickHouse**：LangSmith 停止写入 ClickHouse，因此新 traces 仅存在于 SmithDB 中。只要 ClickHouse 数据和备份仍然存在，你就可以回滚，但回滚不会把这些 traces 复制到 ClickHouse 中。
+1. **删除 ClickHouse 数据**：在回滚窗口结束且你确认 LangSmith 在没有 ClickHouse 的情况下正常工作后，删除 ClickHouse 数据和备份。这会永久删除数据。备份也删除后，你将无法回滚。
+
+## 开始之前 {#before-you-begin}
+
+在更改任何 ClickHouse 设置之前，请确认以下各项：
+
+- **SDK 和 API 迁移**：所有客户端（包括 SDKs、脚本和直接 API 调用）都已[迁移](/langsmith/smithdb-sdk-migration)到 v2 endpoints。以组织管理员身份打开组织设置，前往 **Settings** > **Deprecated API Usage**，确认其中没有调用者。该报告覆盖组织中的每个 workspace。如果你的安装有多个组织，请逐一检查。报告列出最近 7 天内出现的调用者，因此运行频率较低的任务（例如月度报告）只会在下次运行后出现。
+- **LangSmith 版本**：安装运行 LangSmith 0.18，并使用最新的 0.18 Helm chart 部署。要升级，请参阅[升级安装](/langsmith/self-host-upgrades)。LangSmith 0.19 不支持 ClickHouse，因此请在升级到 0.19 前在 0.18 上完成移除。
+- **SmithDB 切换**：你已完成[使用 SmithDB 安装 LangSmith](/langsmith/self-host-smithdb-install)，包括[将查询切换到 SmithDB](/langsmith/self-host-smithdb-install#step-6-switch-queries-to-smithdb)。你的 Helm values 将 `smithdb.langsmith.ingestion.enabled` 和 `smithdb.langsmith.query.enabled` 设置为 `true`，并将 `smithdb.langsmith.migration.enabled` 设置为 `false`。
+- **历史迁移**：如果你迁移了 ClickHouse 历史数据，迁移 Job 会报告 Kubernetes 条件 `Complete`。请参阅[等待完成](/langsmith/self-host-smithdb-migrate#wait-for-completion)。未迁移到 SmithDB 的历史数据（因为未[迁移](/langsmith/self-host-smithdb-migrate)或迁移未完成）会在删除 ClickHouse 数据时丢失。
+- **SmithDB 监控和健康状态**：已设置 [SmithDB dashboards](/langsmith/self-host-observability-dashboards)和[推荐的 alerts](/langsmith/self-host-smithdb-alerts)。SmithDB 已至少健康运行一个完整峰值周期，且不少于 24 小时：没有触发的 alerts、pod 重启或 `OOMKilled` 事件。
+- **回滚窗口**：决定在禁用 ClickHouse 后保留 ClickHouse 数据和备份多长时间。至少保留 7 天。
+
+## 为每种部署做准备 {#prepare-every-deployment}
+
+无论使用哪种 ClickHouse 部署，都请在每台安装上完成 Step 1 到 Step 3。ClickHouse 全程保持运行并接收写入。
+
+<Note>
+如果你使用 [LangSmith 托管的 ClickHouse](/langsmith/langsmith-managed-clickhouse)，请在禁用 ClickHouse 前通过 [Support Portal](https://support.langchain.com/) 联系 LangChain。你可以在 [Step 3](#step-3-wait-for-7-days-with-no-reads) 的 7 天等待期间执行此操作。LangChain 运行 ClickHouse 服务及其备份，因此你需要与 LangChain 一起退役它。
+</Note>
+
+### Step 1. 确认 run 启动时间回填 {#step-1-confirm-the-run-start-time-backfill}
+
+在停止 ClickHouse 读取之前，确认 SmithDB 已完成其 run 启动时间索引的构建。当请求未包含 run 的启动时间时，LangSmith 使用该索引查找 runs。在索引完成之前，这些查找会回退到 ClickHouse，并在 ClickHouse 读取停止后失败。使用[metastore Secret](/langsmith/self-host-smithdb-infrastructure#metastore-secret)中的凭据，对 SmithDB metastore PostgreSQL 数据库运行以下查询：
+
+```sql
+SELECT completed_at FROM public.lsm_backfill_progress WHERE kind = 'run_start_time';
+```
+
+如果查询未返回任何行或返回 `NULL`，则回填尚未完成。请等待并再次运行查询。在 `completed_at` 返回时间戳之前，不要继续。
+
+### Step 2. 停止 ClickHouse 读取 {#step-2-stop-clickhouse-reads}
+
+将以下条目添加到 Helm values 中的顶层 `commonEnv` 列表。不要使用 `smithdb.commonEnv`，它仅适用于 SmithDB workloads。保留现有条目，因为 Helm 会替换列表而不是合并它。然后应用 release：
+
+```yaml
+commonEnv:
+  - name: CLICKHOUSE_QUERY_ENABLED
+    value: "false"
+```
+
+从此以后，LangSmith 不再查询 ClickHouse，已弃用的 endpoints 会返回 HTTP `501`。ClickHouse 继续接收写入。要撤销此步骤，请移除该条目并再次应用 release。
+
+要确认 ClickHouse 读取已关闭，请运行以下命令。将 `LANGSMITH_HOST` 替换为你的 LangSmith 安装的主机名：
+
+```bash
+curl -s https://LANGSMITH_HOST/api/v1/info | jq '.instance_flags | {ch_query_enabled, ch_ingestion_enabled, sdb_query_enabled, sdb_ingestion_enabled}'
+```
+
+输出必须与以下内容匹配：
+
+```json
+{
+  "ch_query_enabled": false,
+  "ch_ingestion_enabled": true,
+  "sdb_query_enabled": true,
+  "sdb_ingestion_enabled": true
+}
+```
+
+如果 `ch_query_enabled` 仍为 `true`，请检查该条目是否位于顶层 `commonEnv` 列表中，以及是否已应用 release。在输出匹配之前，不要继续。
+
+### Step 3. 等待 7 天无读取 {#step-3-wait-for-7-days-with-no-reads}
+
+前往 **Settings** > **Infrastructure** > **Instance**，等待 **ClickHouse** 部分显示 **Safe to turn off**，这表示已有 7 天没有 ClickHouse 读取。该页面每分钟跟踪读取情况，并列出任何剩余的调用者。如果出现调用者，请让其所有者进行迁移。7 天计数会在最后一次读取后重新开始。你以 LangSmith 连接的 ClickHouse 用户身份运行的手动查询也会计为读取，并重启 7 天计时，但仅读取 `system` 表的查询除外。
+
+7 天等待不覆盖运行频率低于每周的任务，例如月度报告。在继续之前，请确保每个此类任务自 [Step 2](#step-2-stop-clickhouse-reads) 以来至少运行过一次，且未出现 HTTP `501` 错误。
+
+**Instance** 页面仅对 instance admins 可用：你的 email 必须列在 `config.superAdmins` 中，并且你需要 `organization:installation-operations:manage` 权限。请参阅[访问该页面](/langsmith/self-host-instance-health#access-the-page)。
+
+如果你无法使用 **Instance** 页面，或想查看计数背后的查询，请改从 LangSmith Helm chart 运行 [`get_clickhouse_reads.sh`](https://github.com/langchain-ai/helm/blob/main/charts/langsmith/scripts/get_clickhouse_reads.sh) 脚本。请从能够访问 ClickHouse 的主机运行它，并使用能够读取[脚本指南](https://github.com/langchain-ai/helm/blob/main/charts/langsmith/docs/GET-CLICKHOUSE-READS.md)中所列 system 表的用户。对于集群内 ClickHouse，请先转发其端口。Service 名称以 `-clickhouse` 结尾：
+
+```bash
+kubectl get service -n NAMESPACE | grep clickhouse
+kubectl port-forward -n NAMESPACE svc/CLICKHOUSE_SERVICE_NAME 8123:8123
+bash get_clickhouse_reads.sh "clickhouse://USER:PASSWORD@localhost:8123/default" --days 2
+```
+
+脚本会以以下退出码之一结束：
+
+- **`0`**：窗口期内每个副本上都没有 LangSmith 读取。
+- **`3`**：LangSmith 仍在读取 ClickHouse。保持 ClickHouse 启用，并使用输出表定位查询。
+- **`4`**：结果不可信，例如某个副本未响应。保持 ClickHouse 启用。
+
+集群内 ClickHouse 仅保留最近 2 个完整天的查询日志。在一周内每 2 天使用 `--days 2` 运行一次脚本，并在第七天再运行一次。对于外部 ClickHouse，连接字符串、其余退出码和所需权限请参阅[脚本指南](https://github.com/langchain-ai/helm/blob/main/charts/langsmith/docs/GET-CLICKHOUSE-READS.md)。
+
+## 识别你的 ClickHouse 部署 {#identify-your-clickhouse-deployment}
+
+在 7 天无读取后，请使用适用于你的部署的指南备份并移除 ClickHouse：
+
+| 部署 | 如何识别 | 指南 |
+|---|---|---|
+| 集群内 | `clickhouse.external.enabled` 为 `false`，并且 LangSmith Helm release 在 release namespace 中运行 ClickHouse StatefulSet。 | [退役集群内 ClickHouse](/langsmith/self-host-smithdb-decommission-clickhouse-in-cluster) |
+| LangSmith 托管 | `clickhouse.external.enabled` 为 `true`，并且 `clickhouse.external.host` 指向 LangChain 为你运行的 [LangSmith 托管 ClickHouse](/langsmith/langsmith-managed-clickhouse) 服务。你必须与 LangChain 协调移除。 | [退役 LangSmith 托管的 ClickHouse](/langsmith/self-host-smithdb-decommission-clickhouse-langsmith-managed) |
+| 自管外部 | `clickhouse.external.enabled` 为 `true`，并且 `clickhouse.external.host` 指向你运行的 ClickHouse 部署，例如由 Kubernetes operator 管理的部署或你自己的 ClickHouse Cloud 服务。 | [退役自管外部 ClickHouse](/langsmith/self-host-smithdb-decommission-clickhouse-external) |
+
+要确认 ClickHouse 是否在集群内运行，请列出 release namespace 中的 StatefulSets：
+
+```bash
+kubectl get statefulset -n NAMESPACE | grep clickhouse
+```
+
+如果命令列出了 ClickHouse StatefulSet，请遵循集群内指南，即使你认为 ClickHouse 是托管的。LangSmith 托管指南仅适用于 LangChain 为你运行的 ClickHouse 服务。
+
+## 故障排查 {#troubleshooting}
+
+| 症状 | 原因 | 操作 |
+|---|---|---|
+| API 调用返回 HTTP `501` | 某个 API key 仍在调用已弃用的 endpoint。ClickHouse 查询关闭后，已弃用的 endpoints 会返回 `501`。 | 检查 **Settings** > **Deprecated API Usage**，并请 key 所有者[迁移](/langsmith/smithdb-sdk-migration)。只要 ClickHouse 仍启用，就可以撤销 [Step 2](#step-2-stop-clickhouse-reads)，在调用者迁移期间恢复这些 endpoints。 |
+| Step 2 后 run 查找失败，或 feedback 返回 HTTP `500` | run 启动时间回填尚未完成，因此不带启动时间的查找仍需要 ClickHouse。 | 撤销 [Step 2](#step-2-stop-clickhouse-reads)，等待 [Step 1](#step-1-confirm-the-run-start-time-backfill) 中的查询返回时间戳，然后再次停止 ClickHouse 读取。 |
+| LangSmith 无法连接到恢复后的 ClickHouse 服务 | 恢复操作创建了一个具有新 host、密码或网络访问权限的服务。 | 更新 ClickHouse 凭据 Secret，并确保 LangSmith 集群可以通过 IP access list 或 private endpoint 访问该服务。 |
+
+有关 SmithDB 问题，请参阅[故障排查 SmithDB](/langsmith/self-host-smithdb-troubleshooting)，或通过 [Support Portal](https://support.langchain.com/) 联系 LangChain。
+
+## 另请参阅 {#see-also}
+
+- [使用 SmithDB 安装 LangSmith](/langsmith/self-host-smithdb-install)
+- [迁移历史数据](/langsmith/self-host-smithdb-migrate)
+- [SDK 和 API 迁移](/langsmith/smithdb-sdk-migration)
+- [连接到外部 ClickHouse 数据库](/langsmith/self-host-external-clickhouse)
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/self-host-smithdb-decommission-clickhouse.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>
