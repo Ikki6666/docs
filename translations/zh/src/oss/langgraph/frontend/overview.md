@@ -8,7 +8,7 @@ description: 将 LangGraph 智能体渲染到前端
 LangGraph 的前端优势在于，UI 可以沿用图的同一结构。节点、state key、checkpoint、interrupt、子图和流式消息都是可见的运行时概念，因此你可以构建解释系统正在做什么的界面，而不是把执行过程隐藏成一条 assistant 消息。
 
 <Note>
-这些模式使用 `@langchain/react` 2.0。如果你使用的是更早版本，请查看 [`@langchain/react` 2.0 迁移指南](/oss/javascript/migrate/react-v2)。Vue、Svelte 和 Angular 包没有 2.0 版本。对于这些包，请使用 0.4.x 系列（npm 标签 `lts`），它像 `@langchain/react` 2.0 一样通过 Agent Server 的 run stream 进行流式传输。
+这些模式使用 `@langchain/react` 2.0。如果你使用的是更早版本，请查看 [`@langchain/react` 2.0 迁移指南](/oss/javascript/migrate/react-v2)。Vue、Svelte 和 Angular 包已不再维护。在这些框架中，请改用 `@langchain/langgraph-sdk` 中的 `client.runs.stream`，参见[从部署流式传输](/oss/javascript/migrate/event-streaming#stream-from-a-deployment)。
 </Note>
 
 ## 架构
