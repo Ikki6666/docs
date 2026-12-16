@@ -107,6 +107,8 @@ curl -X POST https://api.smith.langchain.com/orgs/current/data-planes \
 | `byoiam_enabled` | 可选。如果你使用 `byo_iam = true` 应用了该 module，则为 `true`。 |
 | `sandboxes_enabled` | 可选。`true` 表示在 data plane 中部署 [LangSmith sandboxes](/langsmith/sandboxes)。默认为 `false`。 |
 | `mtu_bytes` | （可选）VPC 的 MTU，取值范围为 1300 到 8896。将其设为 MTU 较小的对等中心 VPC 或互连网络的值，例如 1440。默认采用 GCP 的默认值 1460。参见 [MTU](/langsmith/byoc-networking-gcp#mtu)。 |
+| `custom_hostname` | 可选。你拥有的域名下的主机名，例如 `langsmith.example.com`，用于替代 LangChain BYOC 主机名来访问 data plane。需要指定 `certificate_secret_id`。参见[使用自定义域名](#use-a-custom-domain)。 |
+| `certificate_secret_id` | 使用 `custom_hostname` 时必需。项目中存放该主机名证书的 Secret Manager secret ID。必须以 `ls-` 开头，最多 100 个字符。 |
 
 API 返回 `202`，并附带 data plane 的 `id`、`api_url` 和 `status`。在接受请求之前，LangSmith 会检查它能否模拟 provisioner，以及 provisioner 是否位于该项目中并带有你的 external ID。如果检查失败，响应中会指出问题。参见[排查创建错误](#troubleshoot-create-errors)。
 
@@ -126,6 +128,8 @@ data plane 处于 active 状态后，其中会有一个名为 `dp-<data_plane_na
 
 data plane URL 就是 data plane 的 `api_url`：`https://<data plane ID 的前 8 个字符>.gcp.langchain-byoc.com`。你也可以在 **Settings > Data Planes** 中找到它。
 
+如果创建 data plane 时使用了[自定义域名](#use-a-custom-domain)，则 `api_url` 为 `https://<your hostname>`。
+
 要将应用和 API 客户端指向 data plane，请参阅 [BYOC 使用](/langsmith/byoc-usage)。
 
 <a id="choose-a-public-or-internal-endpoint"></a>
@@ -138,6 +142,60 @@ data plane URL 就是 data plane 的 `api_url`：`https://<data plane ID 的前 
 - **内部**（默认）：ingress 位于内部 load balancer 上，主机名仅在 data plane VPC 内解析。将你的网络连接到该 VPC，例如通过 VPC peering 或 Cloud VPN，并确保主机名可从你的网络解析。参见[连接你的网络](/langsmith/byoc-networking-gcp#connect-your-network)。
 
 data plane 的出站流量通过 Cloud NAT 以静态 IP 地址发出，因此你可以将 data plane 加入允许列表。有关 data plane 需要访问的目的地，请参阅[出站流量](/langsmith/byoc-networking-gcp#outbound-traffic)。
+
+<a id="use-a-custom-domain"></a>
+
+### 使用自定义域名
+
+默认情况下，data plane 使用 LangChain BYOC 主机名和 LangSmith 管理的证书提供服务。要改用你自己的域名下的主机名，请在[创建 data plane](#step-3-create-the-data-plane) 时，在 UI 的 **Custom Hostname** 和 **Certificate Secret** 字段中输入主机名及证书的 Secret Manager secret，或通过 API 的创建请求提供这些信息。创建后无法添加、更改或移除自定义域名。
+
+使用自定义域名时，DNS 记录和证书由你负责。LangSmith 不会为该主机名创建公共 DNS 区域或证书。主机名不能属于 LangChain 域名，例如 `langchain-byoc.com`、`langchain.com` 或 `langchain.dev`。
+
+<Warning>
+使用自定义域名时，你需要管理证书和 DNS 记录。对于证书过期、被撤销或无效，或者你管理的 DNS 记录、区域或提供商造成的停机，LangChain 不承担责任。
+</Warning>
+
+#### 准备证书
+
+证书必须覆盖该主机名。如果你使用或之后可能启用[缩容到零部署](/langsmith/byoc-serverless-dedicated#enable-scale-to-zero)，证书还必须覆盖 `*.<hostname>`，例如 `*.langsmith.example.com`。
+
+<Warning>
+请使用由公共受信任证书颁发机构签发的证书。不支持由私有或公司内部证书颁发机构签发的证书。如果你需要此类证书，请[联系 LangChain 支持](https://support.langchain.com)。
+</Warning>
+
+在创建 data plane 之前或之后，将证书存储在 data plane 项目的 Secret Manager 中：
+
+1. 将证书、中间证书和未加密的私钥合并到一个 PEM 文件中。私钥可以是 PKCS#8、PKCS#1 或 SEC1 格式。
+2. 创建一个 ID 以 `ls-` 开头的 secret，并将 PEM 文件作为其第一个版本：
+
+    ```bash
+    gcloud secrets create ls-langsmith-tls \
+      --project=<project-id> \
+      --data-file=bundle.pem
+    ```
+
+3. 创建 data plane 时，在 UI 中或通过 API 将该 secret ID 作为证书 secret 输入。
+
+data plane 不会等待该 secret。无论 secret 是否存在，data plane 都会进入 `active` 状态；读取 secret 后，你的主机名即可使用 HTTPS。
+
+要续订证书，请向同一个 secret 添加新版本。data plane 每小时读取最新版本。
+
+```bash
+gcloud secrets versions add ls-langsmith-tls \
+  --project=<project-id> \
+  --data-file=bundle.pem
+```
+
+#### 添加 DNS 记录
+
+在你的 DNS 区域中，将主机名指向 data plane 的 ingress 地址。需要添加的记录会在预置期间显示：
+
+- **在 LangSmith 中**：前往 **Settings > Data Planes**，在你的 data plane 上选择 **Settings**，然后打开 **Custom Domain** 标签页。
+- **通过 API**：从 `GET /orgs/current/data-planes/<id>` 的响应中读取 `custom_domain.dns_records`。
+
+列表中包含该主机名的 `A` 记录。使用缩容到零部署时，列表还包含 `*.<hostname>` 的 `A` 记录。只要 data plane 仍在运行，就应保留这些记录。
+
+使用[内部 endpoint](#choose-a-public-or-internal-endpoint) 时，主机名已可在 data plane VPC 内解析。请将记录添加到你的网络使用的私有 DNS 中，以便用户和应用从各自的连接位置解析该主机名。
 
 ### 更改 data plane 设置
 
