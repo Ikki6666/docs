@@ -1,0 +1,125 @@
+## 支持的 trajectory 格式 {#supported-trajectory-formats}
+
+raven-1 会根据 `state` 的结构检测格式，具体如[格式检测](#format-detection)所述。随后，它会在读取前将 trajectory 转换为 LangSmith trajectory 格式。
+
+| 格式 | 以何种形式发送 `state` | evidence 来源字段 |
+|--------|-----------------|-----------------------|
+| [LangSmith trajectory 格式](#langsmith-trajectory-format) | 消息列表，或带有 `messages` 的对象 | `message` 和 `block` |
+| [OpenAI Chat Completions](#openai-chat-completions) | 消息列表，或带有 `messages` 的请求体 | `path` |
+| [OpenAI Responses](#openai-responses) | 输入条目列表，或带有 `input` 的请求体 | `path` |
+| [Anthropic Messages](#anthropic-messages) | 消息列表，或带有 `messages` 的请求体 | `path` |
+| [ATIF](#atif) | 带有 `steps` 的对象 | `path` |
+
+### LangSmith trajectory 格式 {#langsmith-trajectory-format}
+
+Trajectory model evaluator 会以这种格式将每个 thread 的 trajectory 发送给 raven-1。要在直接调用中使用该格式，请将 `state` 发送为消息列表，或发送为包含 `messages` 列表的对象。raven-1 会忽略该对象的其他字段。
+
+每条消息包含以下字段。其他字段会被忽略。
+
+- **`role`**：`human`、`ai`、`system`、`tool` 或 `unknown`。必填。
+- **`content`**：字符串，或内容块列表。必填。
+- **`name`**：工具消息中生成该消息的工具。
+- **`id`**：provider 的消息 ID（如果已记录）。
+- **`tool_call_id`**：工具消息中，该消息所响应的 `tool_call` 块的 `id`。
+
+raven-1 会读取以下内容块：
+
+- **`text`**：读取其 `text` 字段。
+- **`reasoning`**：读取其 `reasoning`；如果 `reasoning` 不存在，则读取 `text`，并将其作为 agent 的推理内容。
+- **`tool_call`** 和 **`invalid_tool_call`**：读取其 `name` 和 `args`。
+- **`image`**：在 `human` 和 `tool` 消息中替换为文本 `[image]`。`ai` 消息中的图像会被丢弃。
+
+其他内容块（包括 `audio`、`video` 和 `file`）不会显示。`role` 为 `unknown` 的消息不会显示。如果 `text` 或 `reasoning` 的值不是字符串，请求会被拒绝并返回 `422`。
+
+evidence 来源会提供 `message` 索引和 `block` 索引；对于字符串内容，`block` 为 `null`。工具调用内部的来源还会提供其引用字段在块内的 `path`，例如 `["args", "destination"]`。与其他格式不同，此处的 `path` 相对于块，而不是相对于 `state`。文本和推理来源会包含指向原始字符串的 `start` 和 `end` 偏移量。
+
+### OpenAI Chat Completions {#openai-chat-completions}
+
+发送 Chat Completions 请求的 `messages` 列表，或发送完整的请求体。除 `messages` 外的字段（例如 `model` 和 `tools`）会被忽略。
+
+| 角色 | 读取的字段 | 读取为 |
+|------|-------------|---------|
+| `system`、`developer` | `content`（字符串或 `text` 部分） | 系统消息 |
+| `user` | `content`（字符串，或 `text`、`image_url`、`input_audio` 和 `file` 部分） | 用户消息 |
+| `assistant` | `content`（字符串，或 `text` 和 `refusal` 部分）、`refusal`、`tool_calls`（`function` 和 `custom`）、`function_call` 以及 `audio` | Agent 消息 |
+| `tool` | `content` 和 `tool_call_id`，其中 `tool_call_id` 必填 | 工具结果 |
+| `function` | `content` 和 `name` | 工具结果 |
+
+模型会将每个媒体部分读取为简短的文本占位符，而不是读取其内容：
+
+- **图像 URL**：`[image: https://example.com/a.png]`。超过 30 个字符的 URL 会被截断，并以 `…` 结尾。
+- **Base64 图像**：其类型和大小，例如 `[image: image/png, 82 KB base64 omitted]`。
+- **音频**：其格式和大小，例如 `[audio: mp3, 9 KB base64 omitted]`。
+- **文件**：其 `filename` 和 `file_id`；对于内联数据，还包括类型和大小，例如 `[file: report.pdf]`。
+- **Assistant 音频回复**：其 `transcript`；如果没有 `transcript`，则为 `[audio reply]`。
+
+当工具调用的 `arguments` 编码的是对象时，会按 JSON 解析。evidence 来源的 `path` 以消息索引开头，例如 `[3, "content"]` 或 `[1, "content", 0, "text"]`；当 `state` 是请求体时，最前面还会加上 `"messages"`。工具调用中的来源会指向该调用的 `name` 或 `arguments`，例如 `[2, "tool_calls", 0, "function", "arguments"]`，其偏移量位于按原样发送的 `arguments` 字符串中。媒体占位符的来源指向其所在的部分，例如 `[0, "content", 1]`，且不带偏移量。看起来像 JSON 的字符串 `content` 会按字面文本读取。
+
+如果你从 LangChain 消息对象开始，请先使用 `convert_to_openai_messages` 进行转换。LangChain 的原生 dump 格式使用 `type` 而不是 `role`，会被拒绝并返回 `422`。
+
+### OpenAI Responses {#openai-responses}
+
+发送输入条目列表，或发送包含 `input` 和可选 `instructions` 的对象（例如完整请求体）。字符串形式的 `input` 会读取为一条用户消息。也接受 JavaScript 版 OpenAI Agents SDK 的历史记录（`result.history`），其中包括 `function_call_result` 条目，以及用 `callId` 代替 `call_id` 的情况。
+
+| 条目 | 读取的字段 | 读取为 |
+|------|-------------|---------|
+| 顶层 `instructions` | 字符串 | 系统消息 |
+| `message`，或仅包含 `role` 和 `content` 的条目 | `role`（`user`、`assistant`、`system` 或 `developer`）以及 `content`（字符串，或 `input_text`、`output_text`、`text` 和 `refusal` 部分） | 用户、Agent 或系统消息 |
+| `reasoning` | 每个 `summary` 和 `content` 条目中的 `text` | Agent 推理 |
+| `function_call` | `call_id`、`name` 和 `arguments` | 工具调用 |
+| `custom_tool_call` | `call_id`、`name` 和 `input` | 工具调用 |
+| `function_call_output`、`function_call_result`、`custom_tool_call_output` | `call_id` 和 `output` | 工具结果 |
+| 任何其他条目，例如 `web_search_call` | `type` | 显示该类型的 Agent 消息，例如 `[web_search_call]` |
+
+加密的推理内容不会被读取。其他内容部分（例如 `input_image` 和 `input_file`）会被替换为其类型，例如 `[input_image]`。evidence 来源的 `path` 以条目索引开头，例如 `[4, "output"]`；当 `state` 是对象时，最前面是 `"input"`，例如 `["input", 4, "output"]`。`instructions` 中的来源路径为 `["instructions"]`，字符串 `input` 中的来源路径为 `["input"]`。调用 `arguments` 的偏移量按发送时字符串中的字符数计算。
+
+### Anthropic Messages {#anthropic-messages}
+
+将 Anthropic Messages 请求的 `messages` 以列表形式发送，或发送包含 `messages` 和可选 `system` 的对象（例如完整请求体）。
+
+| 字段或块 | 读取为 |
+|----------------|---------|
+| 顶层 `system`（字符串或 `text` 块） | 系统消息 |
+| `user` 和 `assistant` 消息（`content` 为字符串或块） | 用户和 Agent 消息 |
+| `text` | 文本 |
+| `thinking` | Agent 推理 |
+| `tool_use`（包含 `id`、`name` 和 `input`） | 工具调用 |
+| `tool_result`（包含 `tool_use_id` 和 `content`，其中 `content` 为字符串或块） | 单独的工具结果消息，而不是新的用户轮次 |
+| 任何其他块，例如 `image`、`document` 或 `redacted_thinking` | 其类型，例如 `[image]` |
+
+evidence 来源的 `path` 以消息索引开头，例如 `[2, "content", 0, "content"]`；当 `state` 是对象时，最前面是 `"messages"`。字符串 system prompt 中的来源路径为 `["system"]`，系统文本块中的来源路径则为 `["system", 0, "text"]` 等。非字符串工具参数（例如 `tool_use` 块的 `input` 中的数字）仅通过路径引用，不带偏移量。
+
+### ATIF {#atif}
+
+将 Harbor [Agent Trajectory Interchange Format](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md)（ATIF）导出内容（例如 `trajectory.json`）作为 `state` 发送。
+
+| 步骤字段 | 读取为 |
+|------------|---------|
+| `source`（`system`、`user` 或 `agent`） | 消息的角色 |
+| `reasoning_content` | 推理 |
+| `message`（字符串，或 `text`、`image` 和 `audio` 部分） | 文本；其中图像和音频分别替换为 `[image]` 和 `[audio]` |
+| `tool_calls`（每项包含 `tool_call_id`、`function_name`，以及作为对象的 `arguments`） | 工具调用。`null` 表示该步骤未发起任何工具调用。 |
+| `observation.results`（每项包含 `source_call_id` 和 `content`） | 每个结果对应一条工具结果消息 |
+
+每个步骤会转换为一条消息，随后每个 `observation` 结果各生成一条工具消息。其他字段（例如指标、`extra` 和嵌套的 subagent trajectories）会被忽略，因此不会分析 subagent trajectories。evidence 来源的 `path` 以 `"steps"` 和步骤索引开头，例如 `["steps", 1, "observation", "results", 0, "content"]`。非字符串工具参数仅通过路径引用，不带偏移量。
+
+## 格式检测 {#format-detection}
+
+raven-1 会按以下顺序检查 `state` 的结构，并采用第一个匹配项：
+
+1. **ATIF**：包含 `steps` 且不包含 `messages` 的对象。
+1. **LangSmith trajectory 格式**：任意消息的 role 为 `human`、`ai` 或 `unknown`。
+1. **Anthropic Messages**：包含顶层 `system` 的对象，且其所有消息的 role 均为 `user` 或 `assistant`。仅 Anthropic 使用的内容块也会匹配：`tool_use`、`tool_result`、`thinking`、`redacted_thinking`、`document`、`search_result`、`container_upload`、`compaction`、任何其他 `*_tool_use` 或 `*_tool_result` 块、带有 `source` 的 `image` 块，或 `type` 为 `message` 的消息中的 `text` 块。如果列表包含仅 Responses 使用的条目（例如 `function_call`），则会跳过此项检查。
+1. **OpenAI Responses**：包含 `input` 且不包含 `messages` 的对象。仅 Responses 使用的条目类型也会匹配：`message`、`reasoning`、`function_call`、`function_call_output`、`function_call_result`、`custom_tool_call` 或 `custom_tool_call_output`。仅 Responses 使用的内容部分也会匹配：`input_text`、`output_text`、`input_image` 或 `input_file`。
+1. **OpenAI Chat Completions**：其他所有情况。
+
+仅包含 `user` 和 `assistant` 消息的纯文本对话不匹配任何特定格式，因此会按 Chat Completions 读取。Anthropic 或 Responses 的纯文本对话也按相同方式分析。
+
+在以下情况下，请求会失败并返回 `422`：
+
+- **不是 trajectory**：`state` 是裸字符串。
+- **没有可分析的内容**：trajectory 不包含 raven-1 可以读取的内容，例如只有一个没有 `summary` 的 Responses `reasoning` 条目。
+- **格式混合**：`state` 混合了多种格式，例如在 Anthropic 对话中出现 Responses 的 `input_text` 部分，或在 Responses 消息上使用 Chat Completions 的 `tool_calls`。raven-1 会拒绝该请求，而不是静默丢弃不匹配的块或字段。
+- **无效消息**：消息不符合其格式，例如 Chat Completions 的 `tool` 消息缺少 `tool_call_id`。
+
+错误的 `detail` 会先列出每种格式的接受规则，然后最多列出 10 个失败项，并给出每个失败项在 `state` 中的位置。

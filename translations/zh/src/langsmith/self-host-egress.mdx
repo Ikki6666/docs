@@ -171,36 +171,38 @@ LangSmith 仅在用户打开合同使用情况页面时调用此 endpoint。默�
 
 ## Operational telemetry
 
-从版本 **0.11** 开始，LangSmith 部署默认会发送 operational telemetry。这些遥测数据有助于 LangChain 团队为自托管实例提供更主动的支持和更快速的故障排查。
-
-<Info>
-Operational telemetry 与 billing telemetry **彼此独立**。你可以禁用 operational telemetry，同时仍然保留 billing telemetry。
-</Info>
+从 v0.11 开始，在线自托管 LangSmith 安装默认将 metrics、traces 和 logs 发送到 `https://beacon.langchain.com`。你可以在不影响[必需的 billing telemetry](#billing-telemetry) 的情况下，独立关闭每种信号。
 
 ### 它的作用
 
-- 支持对自托管实例进行更主动的支持与更快速的故障排查
-- 帮助进行性能调优
-- 基于真实使用模式，帮助确定改进优先级
+LangChain 支持团队使用这些信号排查你的安装。例如，如果 trace 出现延迟，队列深度可以揭示积压，operational traces 可以显示哪个处理步骤耗时最长，logs 可以识别数据库超时。
+
+| 信号 | 你的实例发送什么 | Helm 设置 |
+| --- | --- | --- |
+| [Metrics](#operational-metrics) | 请求计数、大小、延迟、队列深度和数据存储性能 | `config.telemetry.metrics` |
+| [Traces](#operational-traces) | 内部服务操作、耗时和错误状态 | `config.telemetry.traces` |
+| [Logs](#operational-log-messages) | 服务消息，包括 warning 和 error，带有时间戳和诊断属性 | `config.telemetry.logs` |
 
 ### 我们收集什么
 
-- **Request metadata**：匿名化的请求数量、大小和时长
-- **Database metrics**：查询耗时、错误率和性能计数器
-- **Operational traces**：高延迟或失败请求的耗时与错误信息（这些**不是**客户 traces，而是关于 LangSmith 实例本身运行状态的 traces）
-- **Log messages**：仅包含 warning 和 error 级别的日志消息
+你的实例通过 HTTPS 使用 OpenTelemetry Protocol（OTLP）发送这些信号。payload 可以包含服务名称和环境。在 LangSmith v0.19 及更高版本中，它还包含安装 ID，以及（如果你设置了 `config.installationName`）安装名称。在 v0.18 及更早版本中，这三种信号都会包含来自你的许可证的 `customer.id` 和 `customer.name`。
+
+LangChain 的 collector 使用你的许可证来识别你的 organization，并在**收到后**过滤数据：
+
+- **Metrics：** collector 只保留[列出的指标和属性](/langsmith/self-host-telemetry-metrics)。例如，请求路径可能会离开你的环境，尽管 collector 会将其丢弃。
+- **Traces：** collector 会采样 LangSmith 内部操作的 traces，包括缓慢或失败的请求。Operational traces 描述 LangSmith 如何处理请求，而不是你的应用 LLM traces 中的 prompts 和 completions。
+- **Logs：** 默认情况下，collector 保留 warning 级别或更高的 logs，包括 error。
 
 <Info>
 我们不会收集实际 payload 内容、数据库记录，或任何可以识别你的终端用户或客户的数据。所有 telemetry 数据都只与 organization 和 deployment 关联，不会标识到具体用户。我们**不会收集 PII**（个人可识别信息）。
 </Info>
 
-有关 LangChain 保留的每项指标及其保留的属性，请参阅 [operational telemetry 指标参考](/langsmith/self-host-telemetry-metrics)。
-
 ### 如何禁用
 
-你可以在 `langsmith_config.yaml` 文件中设置以下值来禁用 operational telemetry：
+在你的 Helm values 文件（`langsmith_config.yaml`）中，将要停止发送的每种信号设置为 `false`。选择与你的 egress 策略匹配的配置：
 
-```yaml
+<CodeGroup>
+```yaml Disable all operational telemetry
 config:
   telemetry:
     logs: false
@@ -208,11 +210,25 @@ config:
     traces: false
 ```
 
-你也可以只将其中某些值设为 `false`，从而只禁用特定类型的 telemetry。
+```yaml Metrics only
+config:
+  telemetry:
+    logs: false
+    metrics: true
+    traces: false
+```
 
-<Warning>
-禁用 operational telemetry 会停止导出本节描述的日志、指标和 traces，但**不会**禁用 billing telemetry（license verification 和 subscription/usage reporting）。
-</Warning>
+```yaml Metrics and traces only
+config:
+  telemetry:
+    logs: false
+    metrics: true
+    traces: true
+```
+
+</CodeGroup>
+
+即使关闭所有三种信号，也请保持到 `beacon.langchain.com` 的 egress 开放，用于 license verification 和 billing。
 
 ### 为单个数据存储禁用指标 {#disable-metrics-for-one-datastore}
 
@@ -237,28 +253,29 @@ LangSmith 服务仍会发送其自身的指标。要停止发送所有指标，�
 
 ### 示例 payloads
 
+LangSmith v0.18 Python 后端通过 HTTPS 发送二进制 Protobuf。这些示例以 JSON 展示 collector 过滤前的同一 OTLP 数据。它们使用示例值，并省略了一些属性和异常细节。
+
 #### Operational metrics
 
 **Endpoint:** `POST beacon.langchain.com/v1/beacon/v1/metrics`
 
-以下节选的请求展示了两项指标。数值仅作示例，默认的 OpenTelemetry SDK 资源属性已省略。LangChain 的 collector 会丢弃任何不在 [operational telemetry 指标参考](/langsmith/self-host-telemetry-metrics)中的指标和属性，例如下面的 `path` 属性。
+后端在一分钟内对 456 个 `GET /sessions` 请求返回了 HTTP `200`。该计数仅覆盖这一分钟（`aggregationTemporality: 1`，即 delta）。
 
-**Request:**
-
+<Accordion title="查看 operational metrics 请求">
 ```json
 {
   "resourceMetrics": [
     {
       "resource": {
         "attributes": [
-          { "key": "env", "value": { "stringValue": "ls_self_hosted" } },
-          { "key": "customer.id", "value": { "stringValue": "<CUSTOMER_ID_FROM_LICENSE>" } },
-          { "key": "customer.name", "value": { "stringValue": "<CUSTOMER_NAME_FROM_LICENSE>" } }
+          {"key": "env", "value": {"stringValue": "ls_self_hosted"}},
+          {"key": "customer.id", "value": {"stringValue": "<CUSTOMER_ID_FROM_LICENSE>"}},
+          {"key": "customer.name", "value": {"stringValue": "<CUSTOMER_NAME_FROM_LICENSE>"}}
         ]
       },
       "scopeMetrics": [
         {
-          "scope": { "name": "langsmith.self_hosted" },
+          "scope": {"name": "langsmith.self_hosted"},
           "metrics": [
             {
               "name": "self_hosted_langsmith_http_responses_total",
@@ -267,13 +284,14 @@ LangSmith 服务仍会发送其自身的指标。要停止发送所有指标，�
                 "dataPoints": [
                   {
                     "asInt": "456",
-                    "startTimeUnixNano": "1678886400000000000",
-                    "timeUnixNano": "1678886460000000000",
+                    "startTimeUnixNano": "1796126400000000000",
+                    "timeUnixNano": "1796126460000000000",
                     "attributes": [
-                      { "key": "method", "value": { "stringValue": "GET" } },
-                      { "key": "path", "value": { "stringValue": "/sessions" } },
-                      { "key": "status_code", "value": { "stringValue": "200" } },
-                      { "key": "app_name", "value": { "stringValue": "backend" } }
+                      {"key": "method", "value": {"stringValue": "GET"}},
+                      {"key": "path", "value": {"stringValue": "/sessions"}},
+                      {"key": "status_code", "value": {"intValue": "200"}},
+                      {"key": "app_name", "value": {"stringValue": "backend"}},
+                      {"key": "team", "value": {"stringValue": "langsmith-obs"}}
                     ]
                   }
                 ],
@@ -282,107 +300,61 @@ LangSmith 服务仍会发送其自身的指标。要停止发送所有指标，�
               }
             }
           ]
-        },
-        {
-          "scope": { "name": "self_hosted.postgres" },
-          "metrics": [
-            {
-              "name": "self_hosted_pg_stat_activity_count",
-              "description": "Number of connections in this state",
-              "gauge": {
-                "dataPoints": [
-                  {
-                    "asDouble": 12,
-                    "timeUnixNano": "1678886460000000000",
-                    "attributes": [
-                      { "key": "state", "value": { "stringValue": "active" } }
-                    ]
-                  }
-                ]
-              }
-            }
-          ]
         }
       ]
     }
   ]
 }
 ```
+</Accordion>
 
 #### Operational traces
 
 **Endpoint:** `POST beacon.langchain.com/v1/beacon/v1/traces`
 
-**Request:**
+后端在 120 毫秒内处理了一个 `GET /sessions` 请求。服务器 span（`kind: 2`）包含一个耗时 40 毫秒的 PostgreSQL 查询。客户端 span（`kind: 3`）通过 `parentSpanId` 指向服务器 span。
 
+<Accordion title="查看 operational traces 请求">
 ```json
 {
   "resourceSpans": [
     {
       "resource": {
         "attributes": [
-          {
-            "key": "env",
-            "value": {
-              "stringValue": "ls_self_hosted"
-            }
-          },
-          {
-            "key": "service.name",
-            "value": {
-              "stringValue": "langsmith_backend"
-            }
-          }
+          {"key": "service.name", "value": {"stringValue": "langsmith-backend"}},
+          {"key": "env", "value": {"stringValue": "ls_self_hosted"}},
+          {"key": "customer.id", "value": {"stringValue": "<CUSTOMER_ID_FROM_LICENSE>"}},
+          {"key": "customer.name", "value": {"stringValue": "<CUSTOMER_NAME_FROM_LICENSE>"}}
         ]
       },
       "scopeSpans": [
         {
-          "scope": {},
+          "scope": {"name": "opentelemetry.instrumentation.fastapi"},
           "spans": [
             {
               "traceId": "71699b6fe85982c7c8995ea3d9c95df2",
-              "spanId": "3c191d03fa8be0",
-              "parentSpanId": "",
-              "name": "receive_request",
-              "startTimeUnixNano": "1581452772000000321",
-              "endTimeUnixNano": "1581452773000000789",
-              "droppedAttributesCount": 1,
-              "events": [
-                {
-                  "timeUnixNano": "1581452773000000123",
-                  "name": "parse_request",
-                  "attributes": [
-                    {
-                      "key": "request_size",
-                      "value": {
-                        "stringValue": "100"
-                      }
-                    }
-                  ],
-                  "droppedAttributesCount": 2
-                },
-                {
-                  "timeUnixNano": "1581452773000000123",
-                  "name": "event",
-                  "droppedAttributesCount": 2
-                }
-              ],
-              "droppedEventsCount": 1,
-              "status": {
-                "message": "status-cancelled",
-                "code": 2
-              }
-            },
+              "spanId": "3c191d03fa8be001",
+              "name": "GET /sessions",
+              "kind": 2,
+              "startTimeUnixNano": "1796126415000000000",
+              "endTimeUnixNano": "1796126415120000000",
+              "attributes": [
+                {"key": "http.route", "value": {"stringValue": "/sessions"}}
+              ]
+            }
+          ]
+        },
+        {
+          "scope": {"name": "opentelemetry.instrumentation.asyncpg"},
+          "spans": [
             {
               "traceId": "71699b6fe85982c7c8995ea3d9c95df2",
-              "spanId": "0932ksdka12345",
-              "parentSpanId": "3c191d03fa8be0",
-              "name": "process_request",
-              "startTimeUnixNano": "1581452772000000321",
-              "endTimeUnixNano": "1581452773000000789",
-              "links": [],
-              "droppedLinksCount": 3,
-              "status": {}
+              "spanId": "0932abcd12345678",
+              "parentSpanId": "3c191d03fa8be001",
+              "name": "SELECT",
+              "kind": 3,
+              "startTimeUnixNano": "1796126415030000000",
+              "endTimeUnixNano": "1796126415070000000"
             }
           ]
         }
@@ -391,82 +363,53 @@ LangSmith 服务仍会发送其自身的指标。要停止发送所有指标，�
   ]
 }
 ```
+</Accordion>
 
 #### Operational log messages
 
-我们只导出自托管 LangSmith 实例中的 error 日志消息。这样一来，LangChain 团队在排查应用错误时，无需与你的团队来回沟通就能获得必要信息。
-
 **Endpoint:** `POST beacon.langchain.com/v1/beacon/v1/logs`
 
-**Request:**
+缓存 warning 与上方服务器 span 共享同一个 `traceId` 和 `spanId`。该 error 来自另一个单独的请求。后端将每条日志消息格式化为 `body.stringValue` 中的 JSON 字符串。
 
+<Accordion title="查看 operational log messages 请求">
 ```json
 {
   "resourceLogs": [
     {
       "resource": {
         "attributes": [
-          {
-            "key": "service.name",
-            "value": {
-              "stringValue": "langsmith_backend"
-            }
-          }
+          {"key": "service.name", "value": {"stringValue": "langsmith-backend"}},
+          {"key": "env", "value": {"stringValue": "ls_self_hosted"}},
+          {"key": "customer.id", "value": {"stringValue": "<CUSTOMER_ID_FROM_LICENSE>"}},
+          {"key": "customer.name", "value": {"stringValue": "<CUSTOMER_NAME_FROM_LICENSE>"}}
         ]
       },
       "scopeLogs": [
         {
-          "scope": {},
+          "scope": {"name": "app.memoize"},
           "logRecords": [
             {
-              "timeUnixNano": "1581452773000009875",
+              "timeUnixNano": "1796126415010000000",
               "severityNumber": 13,
-              "severityText": "Warning",
+              "severityText": "WARN",
               "body": {
-                "stringValue": "Database connection pool approaching capacity"
+                "stringValue": "{\"level\": \"warning\", \"message\": \"Failed to get cached result\"}"
               },
-              "attributes": [
-                {
-                  "key": "component",
-                  "value": {
-                    "stringValue": "langsmith_backend"
-                  }
-                },
-                {
-                  "key": "pool_size",
-                  "value": {
-                    "intValue": "95"
-                  }
-                }
-              ],
-              "droppedAttributesCount": 0,
-              "traceId": "08040201000000000000000000000000",
-              "spanId": "0102040800000000"
-            },
+              "traceId": "71699b6fe85982c7c8995ea3d9c95df2",
+              "spanId": "3c191d03fa8be001"
+            }
+          ]
+        },
+        {
+          "scope": {"name": "app.main"},
+          "logRecords": [
             {
-              "timeUnixNano": "1581452773000000789",
+              "timeUnixNano": "1796126420000000000",
               "severityNumber": 17,
-              "severityText": "Error",
+              "severityText": "ERROR",
               "body": {
-                "stringValue": "Failed to process trace batch"
-              },
-              "attributes": [
-                {
-                  "key": "component",
-                  "value": {
-                    "stringValue": "langsmith_queue_worker"
-                  }
-                },
-                {
-                  "key": "error_type",
-                  "value": {
-                    "stringValue": "timeout"
-                  }
-                }
-              ],
-              "droppedAttributesCount": 0,
-              "traceId": "",
-              "spanId": ""
+                "stringValue": "{\"level\": \"error\", \"message\": \"Exception in request\"}"
+              }
             }
           ]
         }
@@ -475,6 +418,7 @@ LangSmith 服务仍会发送其自身的指标。要停止发送所有指标，�
   ]
 }
 ```
+</Accordion>
 
 ## Usage telemetry
 
@@ -660,4 +604,4 @@ LangSmith Intelligence 会保留以下用于用量归因和计费的元数据：
 
 ## 我们的承诺
 
-以下承诺适用于本页所述的 billing、operational 和 usage telemetry。除上文所述的安全联系人电子邮件地址外，LangChain 不会在该 telemetry 中存储敏感信息，也不会与第三方共享该 telemetry。日志消息会被过滤，只包含 error 严重级别，并且不会采集可能包含敏感应用数据的日志消息。Engine 对 LangSmith Intelligence 的使用是另一个独立的数据流，详见[自托管上的 Engine](/langsmith/engine-self-hosted)。如果你对发送的数据有任何顾虑，请禁用可选的 telemetry，或[联系销售团队](https://www.langchain.com/contact-sales)。
+以下承诺适用于本页所述的 billing、operational 和 usage telemetry。除上文所述的安全联系人电子邮件地址外，LangChain 不会在该 telemetry 中存储敏感信息，也不会与第三方共享该 telemetry。默认情况下，collector 保留 warning 级别或更高的 operational logs，包括 error。LangChain 不会采集可能包含敏感应用数据的日志消息。Engine 对 LangSmith Intelligence 的使用是另一个独立的数据流，详见[自托管上的 Engine](/langsmith/engine-self-hosted)。如果你对发送的数据有任何顾虑，请禁用可选的 telemetry，或[联系销售团队](https://www.langchain.com/contact-sales)。
