@@ -14,60 +14,59 @@ import LLMGatewayBetaNote from '/snippets/langsmith/llm-gateway-beta-note.mdx';
 bring-your-own-key gateway 调用通常指向一个带 provider 前缀 ID 的模型，例如 `openai/gpt-5.4-mini`。当 model ID 为 `custom/<name>` 时，gateway 会改为从已保存的配置中读取以下内容：
 
 - **Provider 和 model**：gateway 会向上游发送配置中的模型名称，替换请求体中的 `custom/<name>` 值。
-- **API key secret**：gateway 使用配置中指定的 workspace secret 向 provider 进行认证。
-- **连接设置**：base URL、OpenAI provider API（Chat Completions 或 Responses）、Vertex AI 的 project 和 location，以及 Amazon Bedrock 的 **Preferred Bedrock Endpoint**，provider 会按需使用这些设置。只有 gateway 会读取 Bedrock endpoint 设置。
+- **Provider 凭证**：gateway 会根据配置的作用域，从工作区或组织读取配置中指定的 secrets。
+- **连接设置**：base URL、为 OpenAI 或 Azure 选择的 provider API、Vertex AI 的 project 和 location，以及 Amazon Bedrock 的 **Preferred Bedrock Endpoint**，provider 会按需使用这些设置。只有 gateway 会读取 Bedrock endpoint 设置。
 
-gateway 会忽略保存在配置上的生成参数，例如 temperature、top P 和 max output tokens。请改为在每次 API 请求中传入这些参数。
+对于 chat 请求，如果请求未指定输出 token 上限和 reasoning effort，gateway 会将已保存的值用作默认值。其他生成设置（例如 temperature 和 top P）请在每次请求中传入。gateway 会忽略这些设置的已保存值。
 
 工作区管理员可以在 **Settings** > **Model configurations** 下创建配置，组织管理员可以创建[组织范围的配置](/langsmith/model-configurations#organization-scoped-model-configurations)。具体步骤请参见[创建配置](/langsmith/model-configurations#create-a-configuration)。
 
-## 选择配置类型
+## 检查 provider 支持
 
-gateway 可以为以下 providers 调用配置：
+gateway 可以为以下 providers 调用配置。为任何其他 provider 创建的配置都会返回错误。
 
 - **自定义 endpoint**：OpenAI 兼容、Anthropic 兼容和 [TypeSafe 兼容](/langsmith/compatible-decision-model-provider) endpoint。
-- **内置 provider**：Anthropic、Amazon Bedrock、Fireworks、Gemini Enterprise Agent Platform、Google Gemini、OpenAI、TypeSafe 和 xAI。
+- **内置 provider**：Amazon Bedrock、Anthropic、Azure、Databricks、DeepSeek、Fireworks、Gemini Enterprise Agent Platform、Google Gemini、Groq、Mistral、OpenAI、TypeSafe 和 xAI。
 
-为任何其他 provider 创建的配置都会返回错误。每种自定义 endpoint 类型处理其 URL 的方式不同：
+当 gateway 调用某些 provider 时，这些 provider 需要特定设置，或会以不同方式处理已保存的设置：
 
-- **OpenAI 兼容**：base URL 是 API 根路径。gateway 会附加请求路径，例如 `/chat/completions`，不会额外添加 `/v1`，因此如果服务器需要 `/v1`，请在 base URL 中包含它。
-- **Anthropic 兼容**：gateway 会完全按输入的 URL 发送请求，因此请输入完整的 Messages endpoint，例如 `https://example.com/v1/messages`。仅支持 Messages 请求。
-- **TypeSafe 兼容**：gateway 会附加 `/v1/systemone`，除非你清除 **Append /v1/systemone**，此时它会完全按输入的 URL 使用。
+| Provider | gateway 的行为与要求 |
+| --- | --- |
+| OpenAI 兼容 | 将 base URL 视为 API 根路径，并附加请求路径（例如 `/chat/completions`），不会额外添加 `/v1`。如果服务器需要 `/v1`，请在 base URL 中包含它。 |
+| Anthropic 兼容 | 完全按输入的 URL 发送请求，因此请输入完整的 Messages endpoint，例如 `https://example.com/v1/messages`。仅支持 Messages 请求。 |
+| TypeSafe 兼容 | 向 URL 附加 `/v1/systemone`。如果清除 **Append /v1/systemone**，则会完全按输入的 URL 使用。 |
+| Azure | 覆盖 Azure OpenAI 和 Azure AI Foundry。指定 HTTPS 资源 endpoint、部署名称和 API key secret。对于接受 Anthropic Messages 的 Foundry 部署，请将 **Provider API** 设置为 **Messages**；对于支持 Chat Completion 或 Responses API 的部署，请将其设置为 **Chat Completion** 或 **Responses**。 |
+| Databricks | 需要基于 token 的配置；如果启用了 OAuth，则返回错误。在 **Databricks API route** 下，选择 **Model Serving endpoints** 或 **AI Gateway (MLflow API)**，两者都使用上游 Chat Completions 格式。对于 **AI Gateway (native OpenAI API)**，会返回错误。 |
+| DeepSeek、Groq 和 Mistral | 使用配置的 API key secret 调用 provider 的 Chat Completions API。忽略已保存的 base URL。 |
+| Gemini Enterprise Agent Platform（Vertex AI）上的 Claude | 需要 Google 凭证、project 和 location，以及 Claude model ID。调用上游 Messages API。 |
 
 ## 通过 gateway 调用配置
 
-在任意标准 gateway 请求中，把 `custom/<name>` 用作 model ID，并将 `<name>` 替换为该配置在 **Settings** > **Model configurations** 中显示的准确名称：
+把 `custom/<name>` 用作 model ID，并将 `<name>` 替换为该配置在 **Settings** > **Model configurations** 中显示的准确名称。对于 TypeSafe 和 TypeSafe 兼容配置，请使用 [System One endpoint](/langsmith/llm-gateway-decision-models#use-typesafe-jev)（`POST /v1/systemone`），而不是 chat endpoint。
 
-<CodeGroup>
+以下示例通过 Responses API 调用已保存的 chat 配置：
 
-```bash Cloud
+```bash
 curl https://gateway.smith.langchain.com/v1/responses \
     -H "Authorization: Bearer $LANGSMITH_API_KEY" \
     -H "Content-Type: application/json" \
     -d '{"model":"custom/my-openai-config","input":"Hello!"}'
 ```
 
-```bash BYOC
-curl https://<data_plane_host>/gateway/v1/responses \
-    -H "Authorization: Bearer $LANGSMITH_API_KEY" \
-    -H "Content-Type: application/json" \
-    -d '{"model":"custom/my-openai-config","input":"Hello!"}'
-```
-
-</CodeGroup>
+此示例调用 LangSmith Cloud 上的美国 gateway。有关其他区域、BYOC 和自托管安装，请参见[检查可用性](/langsmith/llm-gateway-how-it-works#check-availability)。
 
 gateway 会在 API key 所属工作区中按名称查找配置，包括[组织范围的模型配置](/langsmith/model-configurations#organization-scoped-model-configurations)，将请求路由到配置的 provider 和 endpoint，并以 client 所使用的 [API 格式](/langsmith/llm-gateway-api-formats)返回响应。当工作区配置和组织范围的配置同名时，gateway 会使用工作区配置。
 
-gateway 不会检查 [Feature Access](/langsmith/model-configurations#feature-access) 表，因此无需在工作区中启用，就可以调用组织范围的配置。它还会忽略保存在配置上的 [OAuth client credentials](/langsmith/model-configurations#oauth-client-credentials)，并使用配置的 API key secret 进行认证。
+gateway 不会检查 [Feature Access](/langsmith/model-configurations#feature-access) 表，因此无需在工作区中启用，就可以调用组织范围的配置。它不会使用保存在配置上的 [OAuth client credentials](/langsmith/model-configurations#oauth-client-credentials)。
 
 已保存的配置不会出现在 `GET /v1/models` 列表中，因此请直接与开发者共享配置名称。
 
 如果某条[模型访问策略](/langsmith/llm-gateway-model-access-policies#allow-saved-model-configurations)适用于该请求，该策略必须允许已保存的模型配置，否则 gateway 会返回 `403` 响应。
 
-已保存的配置也可以作为 fallback 链中的主模型或备用模型。具体步骤（包括如何让 Playground prompt 拥有自己的 fallback 行为）请参见[模型 fallback](/langsmith/llm-gateway-fallbacks)。
+模型路由支持已保存的 chat 配置，不支持决策模型配置。可以将已保存的 chat 配置用作 fallback 链中的主模型或备用模型。要让 Playground prompt 拥有自己的 fallback 行为，请参见[为 prompt 设置 fallback](/langsmith/llm-gateway-fallbacks#set-fallbacks-for-a-prompt)。
 
 ## 另请参阅
 
 - [管理模型配置](/langsmith/model-configurations)：创建、编辑和删除配置；配置 OAuth client credentials；管理组织范围的模型配置。
-- [模型 fallback](/langsmith/llm-gateway-fallbacks)：针对备用模型和配置重试失败的请求。
+- [模型路由](/langsmith/llm-gateway-fallbacks)：针对备用模型和配置重试失败的请求。
 - [API 格式](/langsmith/llm-gateway-api-formats)：受支持的请求和响应格式、model ID 语法，以及转换行为。

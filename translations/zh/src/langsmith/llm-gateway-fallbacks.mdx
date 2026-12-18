@@ -1,17 +1,32 @@
 ---
-title: 模型 fallback
-description: 当主模型被限流、报错或返回其他已配置的状态码时，自动针对备用模型重试请求。
+title: 模型路由
+description: 在 LLM Gateway 中定义模型别名、按权重在模型间分发请求，并在请求失败时针对备用模型重试。
 ---
 
 import LLMGatewayBetaNote from '/snippets/langsmith/llm-gateway-beta-note.mdx';
 
 <LLMGatewayBetaNote />
 
-LLM Gateway 中的模型 fallback 会在主模型返回已配置的错误（例如速率限制或 provider 宕机）时，针对一个或多个备用模型重试请求。
+模型路由会告诉 [LLM Gateway](/langsmith/llm-gateway) 哪些模型可以为请求提供服务。路由可让应用在 provider 发生故障时继续运行，并让你无需更改代码即可更改模型。例如，当 provider 返回速率限制错误时，gateway 可以在来自另一个 provider 的备用模型上重试请求。无论哪种情况，你的应用发送的都是同一个请求。
 
-在 LangSmith 中定义一次 fallback 顺序，然后在你的应用中继续使用标准 LLM Gateway endpoint 和 model ID。
+路由会应用于其工作区中的每个调用方，并采用以下两种策略之一：
+
+- **Priority fallback**：gateway 调用一个主模型，仅在尝试失败时按固定顺序尝试备用模型。用于在 provider 宕机和速率限制期间保持请求成功。
+- **[Weighted load balancing](#split-traffic-with-weighted-load-balancing)**：gateway 按各模型的权重比例在一个模型池中分发请求。用于将部分流量转移到新模型，或将负载分散到多个 provider。
+
+路由可以匹配应用已经发送的 model ID，也可以匹配[模型别名](#use-a-model-alias)：你定义的名称，指向该路由而不是某一个 provider。
+
+## 开始之前 {#before-you-begin}
+
+要创建和管理模型路由，你需要：
+
+- **付费方案，且位于 LangSmith Cloud 上。** **Model Routing** 标签页在 Developer 方案中不可用。
+- **`organization:gateway:manage` 权限。** Organization Admins 和 Organization Operators 默认拥有该权限。请参见[组织角色](/langsmith/rbac#organization-roles)。
+- **为组织启用模型别名和加权负载均衡**，才能使用这些功能。每项功能需分别启用。未启用时，**A new alias** 和 **Weighted load balancing** 不可用，但你仍可为现有 model ID 创建 priority fallback 路由。
 
 ## 理解 fallback 行为
+
+当尝试失败时，gateway 会把请求移到路由中的下一个模型。本节介绍控制何时发生这种情况的设置、gateway 会跳过哪些模型，以及它会返回什么。
 
 ### 链的组成部分
 
@@ -43,7 +58,7 @@ LLM Gateway 中的模型 fallback 会在主模型返回已配置的错误（例�
 
 对于每个请求：
 
-1. gateway 会把请求的带 provider 前缀 model ID 匹配到一条 fallback 链，并调用主模型。
+1. gateway 会把 model ID 匹配到一条路由，并调用其主模型。对于别名，链中的第一个模型就是主模型。
 1. 如果这次尝试以触发状态码失败、超时或遇到传输错误，gateway 会按顺序调用下一个 fallback。
 1. gateway 重复上一步，直到出现以下任一情况：
    - 某个模型成功。
@@ -67,39 +82,57 @@ gateway 会跳过任何正在[冷却](#模型冷却)的模型（最后一个除�
 
 fallback 可以使用与主模型不同的 provider 和 API 格式。gateway 会在[受支持的 API 格式](/langsmith/llm-gateway-api-formats)之间转换请求和响应。例如，Anthropic 主模型可以回退到 OpenAI 模型，而 client 无需任何改动。
 
-fallback 链适用于 Chat Completions、Responses 和 Messages 请求，包括统一 endpoint 和 direct model access 路径。其他 endpoint（例如 embeddings，以及通过 direct model access 发出的 Gemini `generateContent` 请求）会直接调用请求的模型，不使用 fallback。
+现有 model ID 的 fallback 链适用于标准路径和 direct model access 路径上的 Chat Completions、Responses 和 Messages 请求。其他 endpoint（例如 embeddings，以及通过 direct model access 发出的 Gemini `generateContent` 请求）会直接调用请求的模型，不使用 fallback。
 
-## 创建 fallback 链
+## 创建模型路由 {#create-a-model-route}
 
-<Warning>
-创建和管理 fallback 链需要 `organization:gateway:manage` 权限。Organization Admins 和 Organization Operators 默认拥有该权限。关于各组织角色可以执行的操作，请参见 [Organization roles](/langsmith/rbac#organization-roles)。
-</Warning>
+创建路由的步骤：
 
-创建 fallback 链的步骤：
-
-1. 前往 **LLM Gateway** 并选择 **Model Fallbacks** 标签页。
-1. 点击 **+ Fallback Chain**。
-1. 选择该链适用的 **Workspace**。
-1. 选择主 provider 和模型。发往这个带 provider 前缀 model ID 的请求，会在主模型尝试失败时使用该链。
-1. 在 **Fallbacks** 下，按 gateway 应尝试的顺序添加一到五个备用模型。可以直接选择 provider 和模型、选择已有的模型配置，或创建自定义模型配置。
-1. 在 **Fallback triggers** 下，检查把请求发送到下一个模型的状态码。按需调整。
-1. （可选）调整[**首次输出时间**](#链的组成部分)，单位为秒。将字段留空可移除超时。
-1. （可选）开启[**模型冷却**](#模型冷却)，并设置跳过模型的时长以及多少次失败会开始冷却。
-1. 点击 **Create chain**。
+1. 在 **LLM Gateway** > **Model Routing** 中，选择 **+ Model route**。
+1. 选择该路由适用的 **Workspace**。
+1. 选择路由匹配的对象：
+   - **An existing model name**：请求已由你的应用发送的 model ID。
+   - **A new alias**：请求由你命名的新 model ID。请参见[使用模型别名](#use-a-model-alias)。
+1. 将路由策略设置为 **Priority fallback** 或[**Weighted load balancing**](#split-traffic-with-weighted-load-balancing)。
+1. 在 **Request Model** 下，选择要请求的模型或已保存的模型配置。或者，如果要路由到别名，请输入别名。
+1. 添加为该路由提供服务的模型。每个模型都可以是 provider 模型或已保存的[模型配置](/langsmith/model-configurations)。
+   - **Priority fallback**：点击 **Add a fallback**，按 gateway 应尝试的顺序添加一到五个备用模型。对于别名，你添加的第一个模型就是主模型。
+   - **Weighted load balancing**：最多添加五个模型，并[为每个模型设置权重](#split-traffic-with-weighted-load-balancing)。
+1. （可选）展开 **Fallback Settings**，检查[fallback 触发条件、首次输出时间](#链的组成部分)和[模型冷却](#模型冷却)。
+1. 点击 **Create route**。
 
 <Tip>
 一个 provider 和模型在每个工作区中最多只能有一条 fallback 链。要更改其行为，请编辑已有的链。
 </Tip>
 
+### 使用模型别名 {#use-a-model-alias}
+
+模型别名是工作区专用的 model ID，它指向一条路由，而不是直接指向某个 provider。使用别名可以在不更改应用中的 model ID 的情况下，更改哪些模型为你的请求提供服务。
+
+别名在工作区内必须唯一，且不区分大小写。
+
+要调用别名，请在发往[标准 LLM Gateway endpoint](/langsmith/llm-gateway-api-formats#compare-api-formats)的请求中将 `model` 设为 `alias/<name>`。使用限定在创建该别名的工作区的 API key。
+
+### 通过加权负载均衡分配流量 {#split-traffic-with-weighted-load-balancing}
+
+加权负载均衡会按每个模型的权重比例选择第一个要尝试的模型。使用它可以在不更改 client 发送的 model ID 的情况下，在模型之间转移流量。如果触发 fallback 触发条件，gateway 会尝试同一模型池中的另一个模型。
+
+选择 **Weighted load balancing** 时，路由表单与 priority fallback 有以下不同：
+
+- **Weights**：最多添加五个不同的模型。为每个模型分配 1 到 1,000 之间的整数权重。权重是相对值，不需要合计为 100。
+- **Session Affinity**（可选）：开启后，对于具有相同[会话或 thread ID](/langsmith/llm-gateway-coding-agents#group-calls-into-conversation-threads)的请求，会按相同顺序尝试模型。默认关闭。即使开启亲和性，没有 ID 的请求也会重新抽取。
+
+对于现有 model ID，模型池必须包含所请求的模型。gateway 不会自动首先尝试该模型。对于别名，所有模型都来自你配置的模型池。
+
 ## 测试 fallback 链
 
-Simulator 会通过 fallback 链发送请求，并为每个模型使用你选择的行为，例如速率限制或宕机。这样你可以在生产环境中的 provider 发生故障之前检查链的路由和新增延迟。
+**Route Simulator** 会使用你为每个模型选择的行为（例如速率限制或宕机）来测试已启用的工作区路由。对于加权路由，它会按配置的顺序尝试模型。它不会测试实际流量分配或会话亲和性。
 
-测试链的步骤：
+测试路由的步骤：
 
-1. 前往 **LLM Gateway** 并选择 **Model Fallbacks** 标签页。
-1. 在该链所在行，点击 **Open in Simulator →**。
-1. 在 **Simulate provider behaviour** 下，为链中的每个模型选择一种行为（Healthy、Timeout、Rate limit 或 Outage）。
+1. 前往 **LLM Gateway** > **Model Routing**。
+1. 在该路由所在行选择播放图标，打开 **Route Simulator**。
+1. 在 **Simulate Provider Behavior** 下，为每个模型选择一种行为（Healthy、Timeout、Rate limit 或 Outage）。
 1. 点击 **Run request**。
 
 结果会显示哪个模型处理了请求，然后列出每次尝试及其状态和耗时。尝试列表下方是 **Fallback hops** 的数量、失败尝试新增的 **Latency added**，以及请求的总 **Tokens**。**View trace** 会打开该请求的 gateway trace，其中包含失败的尝试和处理该请求的那次尝试。
@@ -142,7 +175,7 @@ gateway 会应用为该 API key 所属工作区中的 `<PRIMARY_MODEL_ID>` 配�
 为 prompt 配置 fallback 的步骤：
 
 1. 在 **Settings** > **Model configurations** 中，为 prompt 要使用的 provider 和模型[创建一个模型配置](/langsmith/model-configurations#create-a-configuration)。记下配置名称 `<config_name>`，接下来的两个步骤会用到它。组织范围的配置会从组织 secrets 中读取 provider key，因此如果该 key 是工作区 secret，请创建工作区配置。
-1. 在同一个工作区[创建一条 fallback 链](#创建-fallback-链)。对于主模型，请从模型列表末尾的 **Model configurations** 部分选择你的配置，而不是选择其底层 provider 和模型。链的主模型是 `custom/<config_name>`，与底层模型上的任何链相互独立。
+1. 在同一个工作区[创建一条 priority fallback 路由](#create-a-model-route)。对于主模型，请从模型列表末尾的 **Model configurations** 部分选择你的配置，而不是选择其底层 provider 和模型。链的主模型是 `custom/<config_name>`，与底层模型上的任何链相互独立。
 1. 在 Playground 中[创建一个 prompt](/langsmith/create-a-prompt)。点击当前模型的名称打开 **Model Configuration**，并将 **Provider** 选择为 **LangSmith Gateway**。在 **Model** 字段中输入 `custom/<config_name>`，然后点击 **Apply**。点击 **Start** 检查 prompt 是否可以运行。点击 **Save**，并为 prompt 命名。
 1. 在你的应用中，[连同其模型一起拉取 prompt](/langsmith/manage-prompts-programmatically#pull-a-prompt)。在 Python 中，调用 `client.pull_prompt` 时设置 `include_model=True`。
 

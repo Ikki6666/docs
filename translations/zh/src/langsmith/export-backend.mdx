@@ -1,80 +1,151 @@
 ---
 title: 将 LangSmith telemetry 导出到你的可观测性后端
-sidebarTitle: 将 LangSmith telemetry 导出到你的可观测性后端
-description: 从 Kubernetes 上自托管的 LangSmith 部署收集日志、指标和 traces，并将其导出到可观测性采集器或后端。
+sidebarTitle: 导出 telemetry
+description: 使用 OpenTelemetry 从 Kubernetes 上自托管的 LangSmith 收集指标、日志和 traces，并发送到你的监控后端。
 ---
 
-<Warning>
-**本节仅适用于 Kubernetes 部署。**
-</Warning>
+自托管 LangSmith 服务会暴露[指标](#metrics)、写入[日志](#logs)，并可选择向采集器发送 [traces](#traces)。使用你的 Kubernetes 监控栈保留这些数据、构建仪表板并设置告警。如果不想使用采集器，可以通过[内置可观测性](/langsmith/self-host-instance-health)检查实例健康状态。
 
-自托管 LangSmith 实例会产生日志、指标和 traces 形式的 telemetry 数据。本节介绍如何访问这些数据，并将其导出到可观测性采集器或后端。
+<Note>
+本页介绍的是 LangSmith 自身服务的 telemetry。如果要使用 OpenTelemetry 对自己的应用进行追踪，请参见[使用 OpenTelemetry 进行追踪](/langsmith/trace-with-opentelemetry)。
+</Note>
 
-本节假设已经搭建好了监控基础设施，或者正准备搭建这套基础设施，并希望了解如何配置 LangSmith 以从中采集数据。
+## 配置采集器
 
-这里的基础设施包括：
+这些示例使用 [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/configuration/) 的 Contrib 发行版。示例假设 Helm release 和命名空间都名为 `langsmith`。请替换这些名称以匹配你的安装。请保持指标 endpoint 和采集器监听器为私有。
 
-* 采集器，例如 [OpenTelemetry](https://opentelemetry.io/docs/collector/)、[FluentBit](https://docs.fluentbit.io/manual) 或 [Prometheus](https://prometheus.io/)。
-* 可观测性后端，例如 [Datadog](https://www.datadoghq.com/) 或 [Grafana](https://grafana.com/) 生态系统。
+要采集所需的信号：
 
-## 日志
+1. 运行一个 gateway 采集器来抓取指标并接收 traces。多个副本抓取相同目标会产生重复样本。
+2. 如果要采集容器日志，请在每个节点上以 DaemonSet 形式运行一个采集器。如果你的集群已经通过 [Fluent Bit](https://docs.fluentbit.io/manual/pipeline/inputs/tail)、[Datadog](https://docs.datadoghq.com/containers/kubernetes/log/?tab=datadogoperator) 或其他 agent 转发容器日志，可以跳过此步骤。
+3. 将下文中相关的示例合并到每个采集器的配置中，而不是你的 LangSmith Helm values 中。将此 exporter 添加到每个采集器，并将 endpoint 替换为你的后端的 OTLP HTTP base URL。按你的后端要求配置认证。
 
-参考配置请参阅 [OTel collector 示例](/langsmith/langsmith-collector#logs)。
+```yaml
+exporters:
+  otlp_http:
+    endpoint: https://example.com:4318
+```
 
-LangSmith 自托管部署中的所有服务都会将日志写入所在节点的文件系统以及 stdout。要访问这些日志，需要将采集器配置为从文件系统或 stdout 读取。大多数主流采集器都支持从文件系统读取日志。
-
-* **OpenTelemetry**：[File Log Receiver](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/receiver/filelogreceiver)
-* **FluentBit**：[Tail Input](https://docs.fluentbit.io/manual/pipeline/inputs/tail)
-* **Datadog**：[Kubernetes Log Collection](https://docs.datadoghq.com/containers/kubernetes/log/?tab=datadogoperator)
+较旧的采集器可能需要 `otlphttp` 和 `filelog`，而不是 `otlp_http` 和 `file_log`。在 `service.pipelines` 中使用与 `exporters` 和 `receivers` 相同的名称。如果合并多个示例，请合并 `receivers` 和 `service.pipelines` 键，而不是替换它们。
 
 ## 指标
 
-参考配置请参阅 [OTel collector 示例](/langsmith/langsmith-collector#metrics)。
+LangSmith 服务在 `/metrics` 上暴露 Prometheus 指标。抓取 Kubernetes Service 后面的每个 pod，以便收集每个副本的样本。下表列出了示例 release 的默认 Service 名称和端口。
 
-### LangSmith 服务
+| 组件 | Service | 端口 |
+| --- | --- | --- |
+| 后端 | `langsmith-backend` | `1984` |
+| 平台后端 | `langsmith-platform-backend` | `1986` |
+| Playground | `langsmith-playground` | `1988` |
+| 独立 host 后端 | `langsmith-host-backend` | `1985` |
+| 集群内 ClickHouse | `langsmith-clickhouse` | `9363` |
 
-以下 LangSmith 服务会在 endpoint 上以 Prometheus metrics 格式暴露指标。前端当前不会暴露指标。
+当 `hostBackend.topology` 为 `unified`（默认值）时，host backend Service 会路由到后端 pods。下方的 `drop` 规则会跳过这些重复目标。当值为 `cluster` 时，该 job 会抓取独立的 host backend pods。
 
-* **Backend**：`http://<langsmith_release_name>-backend.<namespace>.svc.cluster.local:1984/metrics`
-* **Platform Backend**：`http://<langsmith_release_name>-platform-backend.<namespace>.svc.cluster.local:1986/metrics`
-* **Playground**：`http://<langsmith_release_name>-playground.<namespace>.svc.cluster.local:1988/metrics`
-* **（仅 LangSmith Control Plane）Host Backend**：`http://<langsmith_release_name>-host-backend.<namespace>.svc.cluster.local:1985/metrics`
+在 LangSmith 命名空间中，为 gateway 的 service account 授予对 pods、Services 和 EndpointSlices 的 `get`、`list` 和 `watch` 权限。将此配置添加到 gateway。如果你已经运行 Prometheus，只需在其配置中使用 `scrape_configs` 部分。
 
-可以使用 [Prometheus](https://prometheus.io/docs/prometheus/latest/getting_started/#configure-prometheus-to-monitor-the-sample-targets) 或 [OpenTelemetry](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/receiver/prometheusreceiver) 采集器抓取这些 endpoints，并将指标导出到你选择的后端。
+```yaml
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: langsmith-services
+          metrics_path: /metrics
+          scrape_interval: 15s
+          kubernetes_sd_configs:
+            - role: endpointslice
+              namespaces:
+                names: [langsmith]
+          relabel_configs:
+            - source_labels: [__meta_kubernetes_service_name]
+              regex: 'langsmith-(backend|platform-backend|playground|host-backend|clickhouse)'
+              action: keep
+            - source_labels: [__meta_kubernetes_endpointslice_port_name]
+              regex: 'backend|platform|playground|host-backend|metrics'
+              action: keep
+            - source_labels: [__meta_kubernetes_service_name, __meta_kubernetes_pod_label_app_kubernetes_io_component]
+              regex: 'langsmith-host-backend;langsmith-backend'
+              action: drop
+            - source_labels: [__meta_kubernetes_namespace]
+              target_label: namespace
+            - source_labels: [__meta_kubernetes_service_name]
+              target_label: service
+            - source_labels: [__meta_kubernetes_pod_name]
+              target_label: pod
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus]
+      exporters: [otlp_http]
+```
 
-### Sandbox hosts
+检查每个预期 pod 是否都显示为健康的抓取目标。查询后端时使用 `/metrics` 上的名称。[telemetry 指标参考](/langsmith/self-host-telemetry-metrics)列出了 LangSmith 上报给 LangChain 的名称，这些名称可能与本地名称不同。
 
-有关带标签页的 SmithDB 和 Sandbox 仪表板，请参见[使用 Datadog 或 Grafana 监控自托管 LangSmith](/langsmith/self-host-observability-dashboards)。该指南涵盖组件采集设置、部署过滤器、平台覆盖范围和兼容性。
+### 采集更多指标
 
-### Frontend Nginx
+该抓取 job 仅涵盖表中的 Services。其他目标需要单独配置：
 
-前端服务会在以下 endpoint 暴露其 Nginx 指标：`langsmith-frontend.langsmith.svc.cluster.local:80/nginx_status`。可以自行抓取这些指标，或者部署一个 [Prometheus Nginx exporter](https://github.com/prometheus-community/helm-charts/tree/main/charts/prometheus-nginx-exporter)。
+- **SmithDB 和 ingestion workers**：组件端口和 pod 注解请遵循[配置 SmithDB 可观测性](/langsmith/self-host-smithdb-observability#metrics)。
+- **Automation rules**：后端已经暴露队列深度。要获取 worker 指标，请启用[队列指标 endpoint](/langsmith/self-host-run-rules-metrics)，并直接抓取 worker pods。
+- **Sandbox hosts**：使用 [Datadog 和 Grafana 仪表板](/langsmith/self-host-observability-dashboards)的采集示例。
+- **PostgreSQL 和 Redis**：集群内 [PostgreSQL](https://github.com/prometheus-community/helm-charts/tree/main/charts/prometheus-postgres-exporter) 和 [Redis](https://github.com/prometheus-community/helm-charts/tree/main/charts/prometheus-redis-exporter) 请使用 Prometheus exporters。对于外部数据库，请使用你的提供商的监控工具。
+- **Frontend**：默认的 NGINX 配置仅允许从 localhost 访问 `/nginx_status`。请在前端 pod 中运行 [NGINX exporter](https://github.com/prometheus-community/helm-charts/tree/main/charts/prometheus-nginx-exporter)，而不是抓取前端 Service。
 
-<Warning>
-**以下部分仅适用于集群内数据库。如果使用的是外部数据库，则需要自行配置指标暴露与抓取。**
-</Warning>
+## 日志
 
-### Postgres + Redis
+Kubernetes 会将容器输出写入每个节点上的日志文件。要采集新条目，请在 DaemonSet 中以只读方式将节点的 `/var/log/pods` 目录挂载到相同路径。请将采集器运行在单独的命名空间中，以免它采集自己的日志。
 
-如果使用的是集群内 Postgres 或 Redis 实例，可以使用 Prometheus exporter 来暴露实例指标。可以部署 [Postgres exporter](https://github.com/prometheus-community/helm-charts/tree/main/charts/prometheus-postgres-exporter) 和/或 [Redis exporter](https://github.com/prometheus-community/helm-charts/tree/main/charts/prometheus-redis-exporter)。
+这个 [file log receiver](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/receiver/filelogreceiver) 会读取 `langsmith` 命名空间中的所有 pods。如果有其他应用共享该命名空间，请缩小文件模式范围。
 
-### Clickhouse
+```yaml
+receivers:
+  file_log:
+    include: [/var/log/pods/langsmith_*/*/*.log]
+    include_file_path: true
+    start_at: end
+    operators:
+      - type: container
+service:
+  pipelines:
+    logs:
+      receivers: [file_log]
+      exporters: [otlp_http]
+```
 
-集群内 Clickhouse 已配置为直接暴露指标，无需额外 exporter。可以让采集器从 `http://<langsmith_release_name>-clickhouse.<namespace>.svc.cluster.local:9363/metrics` 抓取指标。
+采集器启动后，请在后端检查是否有新的日志条目。如果某个节点缺少日志，请检查该节点上是否运行着采集器 pod，以及它是否能够读取已挂载的文件。
 
 ## Traces
 
-参考配置请参阅 [OTel collector 示例](/langsmith/langsmith-collector#traces)。
+服务 tracing 默认关闭。在更新 LangSmith 之前，请先在 gateway 上启用 OpenTelemetry Protocol（OTLP）receiver。请使用 gRPC 采集所有服务的 traces，因为 [SmithDB](/langsmith/self-host-smithdb-observability#logs-and-traces) 仅支持 gRPC。
 
-LangSmith Backend、Platform Backend、Playground 和 LangSmith Queue 部署都已完成 instrumentation，可发出 [Otel](https://opentelemetry.io/docs/concepts/signals/traces/) traces。Tracing 默认关闭，可以在 `langsmith_config.yaml`（或等效）文件中加入以下配置，为所有 LangSmith 服务启用：
+将此配置添加到 gateway，并通过其内部 Kubernetes Service 暴露端口 `4317`：
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [otlp_http]
+```
+
+如果还要通过 OTLP 接收日志，请在 gateway 上添加一个 `logs` pipeline，配置 `receivers: [otlp]` 和 `exporters: [otlp_http]`。
+
+将以下内容合并到你的 **LangSmith Helm values** 中。将 `<collector-service>` 和 `<namespace>` 替换为 gateway 的 Service 名称和命名空间。此示例在集群内部使用明文 gRPC。如果你的 receiver 使用 TLS，请保留默认的 `useTls: true`。
 
 ```yaml
 config:
   observability:
     tracing:
       enabled: true
-      endpoint: "<your_collector_endpoint>"
-      useTls: true # / false
-      env: "ls_self_hosted" # This value will be set as an "env" attribute in your spans
-      exporter: "http" # must be either http or grpc
+      endpoint: "<collector-service>.<namespace>.svc.cluster.local:4317"
+      useTls: false
+      env: "ls_self_hosted"
+      exporter: "grpc"
 ```
+
+[应用你的 Helm values](/langsmith/self-host-upgrades)，然后在 LangSmith 中打开一个项目。在后端检查是否有新的服务 spans。如果没有收到任何 span，请检查协议、端口和 TLS 设置是否与 gateway receiver 匹配。

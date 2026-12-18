@@ -8,6 +8,8 @@ import LsMetadataParametersBasicJava from '/snippets/code-samples/ls-metadata-pa
 import LsMetadataParametersBasicKt from '/snippets/code-samples/ls-metadata-parameters-basic-kt.mdx';
 import LsMetadataParametersConfiguredJava from '/snippets/code-samples/ls-metadata-parameters-configured-java.mdx';
 import LsMetadataParametersConfiguredKt from '/snippets/code-samples/ls-metadata-parameters-configured-kt.mdx';
+import RunStatusEndPy from '/snippets/code-samples/run-status-end-py.mdx';
+import RunStatusEndJs from '/snippets/code-samples/run-status-end-js.mdx';
 
 当你使用 LangSmith 为 LLM 调用做 tracing 时，通常会希望[追踪成本](/langsmith/cost-tracking)、比较模型配置，以及分析不同提供商之间的性能表现。LangSmith 的原生集成，比如 [LangChain](/langsmith/trace-with-langchain) 或 [OpenAI](/langsmith/trace-openai) / [Anthropic](/langsmith/trace-anthropic) 包装器，会自动处理这些信息；但对于自定义模型包装器和自托管模型，则需要一种标准化方式来提供这些信息。LangSmith 为此使用 `ls_` metadata 参数。
 
@@ -19,7 +21,6 @@ import LsMetadataParametersConfiguredKt from '/snippets/code-samples/ls-metadata
 - **记录模型配置**，例如 temperature、max tokens 等，用于实验对比。
 - **按 provider 或配置项过滤和分析 traces**。
 - **为自定义 agent instrumentation 定制 Trajectory 视图的渲染效果**。
-- **标记中断错误**，让 LangSmith 将 interrupted runs 与其他错误区分开来。
 - **提升调试能力**，准确记录每次 run 使用的模型设置。
 
 ## 基本用法示例
@@ -130,7 +131,7 @@ const myConfiguredLlm = traceable(
 | [`ls_invocation_params`](#ls_invocation_params) | `object` | No | 附加调用参数 |
 | [`ls_agent_type`](#ls_agent_type) | `string` | No | 控制 agent runs 在 Trajectory 视图中的展示方式：`"root"`、`"subagent"` 或 `"middleware"` |
 | [`ls_message_view_exclude`](#ls_message_view_exclude) | `boolean` | No | 在 Trajectory 视图中隐藏该 run |
-| [`ls_is_error_interrupt`](#ls_is_error_interrupt) | `boolean` | No | 当设为 `true` 时，将 errored run 标记为 interrupted |
+| [`ls_is_error_interrupt`](#ls_is_error_interrupt) | `boolean` | No | 已弃用。设为 `true` 时会将出错的 run 标记为 interrupted。请改为发送该 run 的 [`status`](#run-status-cancelled-and-interrupted) |
 
 \* `ls_provider` 和 `ls_model_name` 必须一起提供，才能启用成本追踪
 
@@ -382,14 +383,21 @@ def classify_intent(query: str) -> str:
 
 ### `ls_is_error_interrupt`
 
+<Warning>
+**已弃用。** 保留 `ls_is_error_interrupt` 是为了向后兼容，LangSmith 计划移除它。请改为发送明确的 run `status`，值为 `cancelled` 或 `interrupted`。请参见 [Run 状态：cancelled 和 interrupted](#run-status-cancelled-and-interrupted)。
+</Warning>
+
 - **Type:** `boolean`
 - **Required:** No
 
 **作用：**
-当某个带错误的 run 设置为 `true` 时，会将其状态标记为 interrupted，而不是 error。
+当某个最终以错误结束的 run 设为 `true` 时，LangSmith 会将该 run 的状态存储为 `interrupted`，而不是 `error`。对没有错误的 run 没有影响。
 
 **适用场景：**
-当你的 instrumentation 能识别某个错误实际上代表了中断，例如用户中断或 human-in-the-loop 中断，并且你希望 LangSmith 将其与其他错误区分展示时。
+仅用于保持现有的 instrumentation 正常工作。该标志无法区分暂停和停止，因此对于新的 instrumentation：
+
+- 如果该 run 是被有意停止的，例如用户停止，请发送 `cancelled`。
+- 如果该 run 已暂停并等待输入，例如 human-in-the-loop 暂停，请发送 `interrupted`。
 
 **示例：**
 ```python
@@ -400,6 +408,7 @@ metadata={
 
 **关系：**
 - 只会影响带有 error 的 runs。
+- 显式的 `cancelled` 或 `interrupted` 状态优先于该标志。
 - 与模型标识和成本追踪 metadata 独立。
 
 ### `ls_run_depth`
@@ -516,9 +525,44 @@ metadata_key = 'ls_run_depth' AND metadata_value = 0
 - 不会影响 LangSmith 的行为，也不会直接影响成本计算。
 - 适合用于实验对比和调试。
 
-### 中断渲染
+### Run 状态：cancelled 和 interrupted {#run-status-cancelled-and-interrupted}
 
-当某个 run 的错误应被展示为 interrupted 而非 error 时，请将 [`ls_is_error_interrupt`](#ls_is_error_interrupt) 设为 `true`。这个参数只会影响带有 error 的 runs。
+run 默认以 `success` 或 `error` 结束。对于已经结束的 run，生产者还可以发送显式的顶层 `status`，以便 LangSmith 区分两种并非失败的结果：
+
+| 状态 | 含义 | 示例 |
+| --- | --- | --- |
+| `cancelled` | 该 run 被有意结束，且不会继续运行。 | 用户停止该 run、更新的消息将其取代，或回滚将其丢弃。 |
+| `interrupted` | 该 run 已暂停并等待输入，预计会继续运行。 | human-in-the-loop 暂停，或 LangGraph `interrupt()`。 |
+
+超时、关闭以及未标记为预期的取消仍保持 `error`。LangSmith 接受 `success`、`error`、`cancelled` 和 `interrupted`（不区分大小写），并忽略其他任何值。客户端发送的状态仅在 run 结束后生效；仍在运行的 run 保持 `pending`。`cancelled` 或 `interrupted` run 不会计入错误，因此不会触发错误率[告警](/langsmith/alerts)，也不会匹配[trace 过滤器](/langsmith/filter-traces)中的 `status:error`。
+
+<Note>
+发送显式 `status` 需要以下版本或更高版本：
+
+- Python 的 `langsmith`：0.16.3。
+- JavaScript 的 `langsmith`：0.14.1。
+- `langchain-core`：1.9.1，并搭配 `langsmith` 0.16.3 或更高版本。
+- `@langchain/core`：1.5.4。
+- `@langchain/langgraph`：1.8.1，用于将 LangGraph 中断报告为 `interrupted`。
+- 自托管 LangSmith：v0.19 或更高版本，用于存储该状态。更早的版本会忽略该状态，并根据错误推导状态。
+
+较旧的 LangChain tracer 会忽略该状态，继续报告 `error`。较旧的 `langsmith` SDK 不接受 `RunTree.end` 上的 `status` 参数。在弃用标志和错误文本匹配被移除之前，带有错误且 `ls_is_error_interrupt: true` 的 run 仍会被 LangSmith 标记为 `interrupted`；当客户端未发送状态时，LangSmith 还会回退为在错误文本中匹配 `GraphInterrupt`。
+</Note>
+
+要发送状态：
+
+<CodeGroup>
+
+<RunStatusEndPy />
+<RunStatusEndJs />
+</CodeGroup>
+
+当你使用 LangChain 或 LangGraph 时，tracer 会替你发送状态：
+
+- 由 LangGraph.js `interrupt()` 抛出的 `GraphInterrupt` 会以 `interrupted` 发送。
+- 要将停止标记为 `cancelled`，请使用 `ExpectedCancellation` 标记进行取消。在 Python 中，将其作为取消消息传入：`task.cancel(msg=ExpectedCancellation("user interrupt"))`。在 JavaScript 中，将其作为中止原因传入：`controller.abort(new ExpectedCancellation("user interrupt"))`。请从 `langchain_core.exceptions`（Python）或 `@langchain/core/errors`（JavaScript）导入它。
+
+对于 [OpenTelemetry](/langsmith/trace-with-opentelemetry)，将 `langsmith.metadata.ls_run_status` span 属性设置为 `cancelled` 或 `interrupted`。
 
 ### Invocation params 的特殊情况
 
@@ -571,16 +615,16 @@ async def main():
         ]
 
     # Filter runs by provider
-    runs = await query('and(eq(metadata_key, "ls_provider"), eq(metadata_value, "openai"))')
+    runs = await query('metadata.ls_provider:openai')
 
     # Filter by specific model
-    runs = await query('and(eq(metadata_key, "ls_model_name"), eq(metadata_value, "gpt-6.1-sol"))')
+    runs = await query('metadata.ls_model_name:gpt-6.1-sol')
 
     # Filter root runs only (top-level traces)
-    runs = await query('and(eq(metadata_key, "ls_run_depth"), eq(metadata_value, 0))')
+    runs = await query('metadata.ls_run_depth:0')
 
     # Filter by temperature threshold
-    runs = await query('and(eq(metadata_key, "ls_temperature"), gt(metadata_value, 0.5))')
+    runs = await query('metadata.ls_temperature:>0.5')
 
 
 asyncio.run(main())
@@ -607,16 +651,16 @@ async function query(filter: string) {
 }
 
 // Filter runs by provider
-const runsByProvider = await query('and(eq(metadata_key, "ls_provider"), eq(metadata_value, "openai"))');
+const runsByProvider = await query('metadata.ls_provider:openai');
 
 // Filter by specific model
-const runsByModel = await query('and(eq(metadata_key, "ls_model_name"), eq(metadata_value, "gpt-6.1-sol"))');
+const runsByModel = await query('metadata.ls_model_name:gpt-6.1-sol');
 
 // Filter root runs only (top-level traces)
-const rootRuns = await query('and(eq(metadata_key, "ls_run_depth"), eq(metadata_value, 0))');
+const rootRuns = await query('metadata.ls_run_depth:0');
 
 // Filter by temperature threshold
-const highTempRuns = await query('and(eq(metadata_key, "ls_temperature"), gt(metadata_value, 0.5))');
+const highTempRuns = await query('metadata.ls_temperature:>0.5');
 ```
 
 </CodeGroup>
