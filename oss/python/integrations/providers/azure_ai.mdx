@@ -226,6 +226,110 @@ result = agent.invoke(
 
 更多信息，请参见 [Backend 集成](/oss/python/integrations/backends)。完整的用法细节和安全指引，请参见[包仓库](https://github.com/langchain-ai/langchain-azure/tree/main/libs/azure-storage)。
 
+### Azure Files
+
+> [Azure Files](https://learn.microsoft.com/azure/aks/azure-files-csi) 提供可通过 NFS 4.1 访问的全托管云文件共享。在 Azure Kubernetes Service (AKS) 上挂载 Azure Files 的 `ReadWriteMany` (RWX) 持久卷，可为 Deep Agents 提供真正的 POSIX 文件系统，在 Pod 重启后仍能保留，并支持跨节点进行多 agent 交接，无需额外的存储 SDK。
+
+当 agent 需要挂载的 POSIX 目录（例如 `git` 仓库、shell 工具，或跨 Kubernetes Pod 共享的评审产物）时，可将 **Azure Files** 与 `FilesystemBackend` 配合使用。如果希望在不挂载卷的情况下实现虚拟对象存储持久化，请使用上文的 **Azure Blob Storage (`AzureBlobBackend`)**。
+
+**StorageClass 和 PVC (AKS)：**
+
+在 AKS 上使用 Kubernetes 1.35 或更高版本时使用 `PremiumV2_LRS`（SSD Provisioned v2），在更早版本上使用 `Premium_LRS`：
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: azurefiles-deepagents-nfs
+provisioner: file.csi.azure.com
+reclaimPolicy: Retain
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+parameters:
+  protocol: nfs
+  skuName: PremiumV2_LRS
+  provisionedIops: "10000"
+  provisionedBandwidth: "250"
+mountOptions:
+  - nconnect=4
+  - noatime
+  - actimeo=30
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: deepagents-workspace
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: azurefiles-deepagents-nfs
+  resources:
+    requests:
+      storage: 100Gi
+```
+
+**在非 root Pod 中挂载 RWX PVC：**
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: deepagent-worker
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+  containers:
+    - name: agent
+      image: my-registry/deepagent:latest
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: workspace
+          mountPath: /mnt/azurefiles
+          subPath: agents/session-1
+  volumes:
+    - name: workspace
+      persistentVolumeClaim:
+        claimName: deepagents-workspace
+```
+
+**配置 `CompositeBackend`：**
+
+将共享工作区目录路由到已挂载的卷，并设置 `virtual_mode=True`，同时将 Deep Agents 内部状态以临时方式保留在 `StateBackend` 中：
+
+```python
+from deepagents import create_deep_agent
+from deepagents.backends import CompositeBackend, FilesystemBackend, StateBackend
+
+agent = create_deep_agent(
+    backend=CompositeBackend(
+        default=StateBackend(),
+        routes={
+            "/workspace/": FilesystemBackend(
+                root_dir="/mnt/azurefiles/workspace", virtual_mode=True
+            ),
+            "/reviews/": FilesystemBackend(
+                root_dir="/mnt/azurefiles/reviews", virtual_mode=True
+            ),
+        },
+    )
+)
+```
+
+挂载 NFS 工作区的运维注意事项：
+
+- **避免将包安装到 NFS**：将 Python 虚拟环境或 `node_modules` 内置到容器镜像中，或将其安装到 Pod 本地的 `/tmp`，而不是放到共享文件共享中。
+- **将内部状态保留在 `StateBackend` 中**：使用 `StateBackend` 作为 `CompositeBackend` 的默认 backend，可以让 `/large_tool_results/` 和 `/conversation_history/` 不进入共享项目文件夹。
+- **隔离不可信的 shell 执行**：运行不可信的 agent 生成代码时，使用[沙箱 backend](/oss/python/deepagents/sandboxes)，而不是宿主 shell 访问。
+
+有关更多信息，请参见 [Deep Agents backends](/oss/python/deepagents/backends)。
+
 ## Memory
 
 ### Microsoft Foundry memory

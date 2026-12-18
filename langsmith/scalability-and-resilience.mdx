@@ -1,41 +1,52 @@
 ---
 title: 可扩展性与韧性
 sidebarTitle: 可扩展性与韧性
+description: 了解 Agent Server 如何水平扩展其 API 服务器和队列 worker，以及如何从关停、崩溃和 Postgres 或 Redis 故障中恢复。
 ---
 
-LangSmith 在设计上可以随着你的工作负载进行水平扩展。服务的每个实例都是无状态的，不会在内存中保留资源。系统能够平滑地处理新实例的加入和移除，包括硬关闭场景。
+Agent Server 在设计上可以随着你的工作负载进行水平扩展。服务的每个实例都是无状态的，不会在内存中保留资源。系统能够处理实例的加入和移除，包括硬关闭。
 
 ## 服务器扩展性
 
-随着你为服务添加更多实例，只要前面放置了合适的负载均衡机制，这些实例就会共同分摊 HTTP 流量。在大多数部署模式中，我们会自动为服务配置负载均衡器；而在“self-hosted without control plane”这种模式下，则需要你自己添加负载均衡器。由于所有实例都是无状态的，任何负载均衡策略都可以使用，不需要，也不建议使用 session stickiness。任意服务器实例都可以通过 Redis PubSub 与任意队列实例通信，这意味着，取消一个进行中的 run，或对其进行流式输出的请求，都可以由任意实例来处理。
+随着你为服务添加更多实例，只要前面放置了负载均衡器，这些实例就会共同分摊 HTTP 流量。大多数部署选项会自动为服务配置负载均衡器。对于[独立服务器](/langsmith/deploy-standalone-server)（不使用控制平面运行），你需要自行添加负载均衡器。由于实例是无状态的，任何负载均衡策略都适用，既不需要也不建议使用会话粘性。任意服务器实例都可以通过 Redis PubSub 与任意队列实例通信，因此任意实例都可以处理取消或流式传输进行中 run 的请求。
 
 ## 队列扩展性
 
-随着你为服务增加更多实例，run 吞吐量会线性提高，因为每个实例都被配置为处理固定数量的并发 runs（默认为 10）。每个 run 的每一次 attempt 都会由单个实例处理，并通过 Postgres 的 MVCC 模型保证 exactly-once 语义（关于崩溃恢复细节，请参见下文）。对于因瞬时数据库错误而失败的 attempts，系统最多会重试 3 次。我们不会使用长生命周期事务或锁，这让我们能够更高效地利用 Postgres 资源。
+每增加一个队列 worker，run 吞吐量就会线性提高，因为每个 worker 会执行固定数量的并发 runs：`N_JOBS_PER_WORKER`，默认值为 10。该值决定并发 run 执行数，而不是部署能够处理多少 API 请求。单个实例处理每个 run 的每次尝试，Postgres 的 MVCC 模型保证 exactly-once 语义。有关 Agent Server 在崩溃后如何恢复 runs，请参阅[韧性](#resilience)。当某次尝试因可重试错误（如瞬时数据库错误）失败时，Agent Server 会将该 run 放回队列。默认情况下，每个 run 最多尝试三次（包括第一次）。要更改该限制，请设置 [`BG_JOB_MAX_RETRIES`](/langsmith/env-var-cloud#bg_job_max_retries)。Agent Server 不使用长生命周期事务或锁，从而更高效地利用 Postgres 资源。
 
 ## 韧性
 
-当某个队列实例正在处理某个 run 时，该队列 worker 会定期把 heartbeat 时间戳写入 Redis。
+当队列 worker 处理某个 run 时，它会定期在 Postgres 中记录 heartbeat 时间戳。当部署使用 Redis 时，worker 也会在 Redis 中记录 heartbeat。
 
-当服务收到优雅关闭请求（SIGINT）时，实例会进入 shutdown 模式，此时会：
+当实例收到关闭信号（`SIGTERM`）时，它会进入 shutdown 模式，此时会：
 
-* 停止接收新的 HTTP 请求
-* 给正在执行的 runs 一个有限的秒数去完成，如果未能完成，就会被重新放回队列
-* 阻止该实例继续从队列中拾取新的 runs
+- 停止接收新的 HTTP 请求。
+- 停止从队列中拾取 runs。
+- 给进行中的 runs 一段宽限期来完成或排空。宽限期默认为 180 秒。要更改它，请设置 [`BG_JOB_SHUTDOWN_GRACE_PERIOD_SECS`](/langsmith/env-var-cloud#bg_job_shutdown_grace_period_secs)。
 
-如果由于服务器崩溃或基础设施故障而发生硬关闭，那么所有正在执行中的 runs 都会由一个内部 sweeper task 接管。它会寻找那些已经超出 heartbeat 窗口的 in-progress runs。Sweeper 每 2 分钟运行一次，并把这些 runs 重新放回队列，供其他实例接手。
+在启用了 drained-run resumption 的、基于 Postgres 的部署中，符合条件的 Python runs 会在下一个 step 边界停止并返回队列，另一个 worker 会从最新的 checkpoint 恢复每个 run。从 Agent Server v0.20.0rc1 开始，drained-run resumption 默认开启。当宽限期结束时，服务器会取消仍停留在某个 step 内的 runs，并将它们返回队列进行重试。JavaScript 和无状态 runs 不会排空：它们会在宽限期内完成。有关资格、版本要求以及重试 run 如何恢复，请参阅[更新有活动 runs 的 Agent Server](/langsmith/agent-server-revisions#update-an-agent-server-with-active-runs)。
+
+如果服务器崩溃或基础设施故障导致硬关闭，内部 sweeper task 会恢复当时正在进行中的 runs。默认每 2 分钟，sweeper 会查找 heartbeat 已过期的 in-progress runs，并将它们放回队列供另一个实例拾取。
 
 ## Postgres 韧性
 
-对于由 LangSmith 托管 Postgres 数据库的部署模式，我们会定期备份，并维护持续复制的 standby 副本，以便自动故障切换。这套 Postgres 配置仅在 [Cloud deployment option](/langsmith/cloud) 中的 [Dedicated deployment type](/langsmith/cloud-platform-features#deployment-types) 可用。
+在 LangSmith 管理 Postgres 数据库的部署选项中，LangSmith 会定期备份，并维护持续复制的 standby 副本以进行自动故障切换。这套 Postgres 配置仅在 [Cloud deployment option](/langsmith/cloud) 的 [Dedicated deployment type](/langsmith/cloud-platform-features#deployment-types) 中可用。如果你[将 checkpoints 存储在 MongoDB 中](/langsmith/configure-checkpointer)，则由你管理该 MongoDB 实例，这些 Postgres 备份不包含 checkpoint 数据。
 
-所有与 Postgres 的通信都会对可重试错误进行重试。如果 Postgres 只是短暂不可用，例如数据库重启期间，大多数甚至全部流量都应能继续成功。若 Postgres 长时间故障，则 Agent Server 将不可用。
+Agent Server 会重试因可重试错误而失败的 Postgres 操作。如果 Postgres 短暂不可用，例如数据库重启期间，大多数或全部流量应能继续成功。如果 Postgres 持续不可用，Agent Server 将变得不可用。
 
 ## Redis 韧性
 
-所有需要持久化存储的数据都保存在 Postgres 中，而不是 Redis。Redis 仅用于临时元数据和实例之间的通信。因此，我们对 Redis 不要求持久化能力。
+Agent Server 将所有需要持久化存储的数据保存在 Postgres 中，或者在你将 MongoDB 配置为 checkpointer 后端时保存在 MongoDB 中。它不会在 Redis 中存储持久化数据。它仅将 Redis 用于临时元数据和实例之间的通信，因此 Redis 没有持久化要求。
 
-所有与 Redis 的通信也都会对可重试错误执行重试。如果 Redis 只是短暂不可用，例如数据库重启期间，大多数甚至全部流量都应能继续成功。若 Redis 长时间故障，则 Agent Server 将不可用。
+Agent Server 会重试因可重试错误而失败的 Redis 操作。如果 Redis 短暂不可用，例如数据库重启期间，大多数或全部流量应能继续成功。如果 Redis 持续不可用，Agent Server 将变得不可用。
+
+## 另请参阅
+
+- [Agent Server](/langsmith/agent-server)
+- [数据平面](/langsmith/data-plane)
+- [为扩展性配置 Agent Server](/langsmith/agent-server-scale)
+- [自定义 Agent Server 自动扩缩容](/langsmith/self-hosted-autoscaling-overrides)
+- [自托管 LangSmith 的灾难恢复](/langsmith/self-host-disaster-recovery)
 
 ---
 
