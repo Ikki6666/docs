@@ -1,0 +1,83 @@
+---
+title: 出站身份
+sidebarTitle: 出站身份
+description: 让 LangSmith 以你的工作区身份签名短期令牌来向你的云进行认证，而无需使用存储的密钥。
+---
+
+出站身份（outbound identity）是工作区中的一条记录，LangSmith 以该身份签名短期 OpenID Connect（OIDC）令牌。信任 LangSmith 签发者（issuer）并且信任该身份 subject 的系统，可以接受这些令牌来替代存储的密钥，或者用它们交换自己的短期凭据。例如，Google Cloud 的 [Workload Identity Federation](https://cloud.google.com/iam/docs/workload-identity-federation) 会用这些令牌交换 Google 访问令牌。
+
+## 令牌声明 {#token-claims}
+
+每个令牌包含以下声明：
+
+| 声明 | 值 |
+| ----- | ----- |
+| `iss` | 你所在区域的 LangSmith API 主机：`https://api.smith.langchain.com`（美国）、`https://eu.api.smith.langchain.com`（GCP 欧洲）、`https://apac.api.smith.langchain.com`（GCP 亚太）、`https://aws.api.smith.langchain.com`（AWS 美国）。 |
+| `sub` | `ws:<workspace_id>:identity:<identity_id>` |
+| `aud` | 你为该身份选择的受众（audience）。 |
+
+<Warning>
+同一区域内的所有工作区共享同一个 LangSmith 签发者。信任某个身份时，务必锁定精确的 subject，并只向该精确 subject 授予访问权限，绝不要向签发者签发的所有 subject 授予。否则你的云会接受来自任意工作区的令牌。
+</Warning>
+
+## 创建出站身份 {#create-an-outbound-identity}
+
+创建身份需要 `workspaces:integrations:manage` 权限。每种用途使用一个身份，例如每个导出目的地各用一个，这样每个身份都有自己的 subject。
+
+```bash
+curl --request POST \
+  --url 'https://api.smith.langchain.com/v1/agent-auth/outbound-identities' \
+  --header 'Content-Type: application/json' \
+  --header 'X-API-Key: YOUR_API_KEY' \
+  --header 'X-Tenant-Id: YOUR_WORKSPACE_ID' \
+  --data '{
+    "name": "gcs-export-prod",
+    "audience": "langsmith-bulk-export",
+    "allowed_urls": ["https://sts.googleapis.com"]
+  }'
+```
+
+响应中包含该身份的 `id` 以及需要信任的 `subject`。
+
+- `allowed_urls` 为可选项。它限制 LangSmith 向哪些地址发送该身份的令牌。要与 Google Cloud 交换令牌，请加入 `https://sts.googleapis.com`。
+- `allowed_agent_uuids` 为可选项。它将该身份限制为仅限列出的 agent。对于不以 agent 形式运行的功能（例如批量导出），请保持不设置。
+
+## 在 Google Cloud 中信任身份 {#trust-an-identity-from-google-cloud}
+
+1. 创建一个工作负载身份池（workload identity pool）和一个 OIDC 提供方，使其针对该身份的 subject 信任 LangSmith 的签发者，并允许其受众。subject 映射和属性条件两者均为必填：
+
+    ```bash
+    gcloud iam workload-identity-pools create langsmith --location global
+    gcloud iam workload-identity-pools providers create-oidc langsmith \
+      --location global --workload-identity-pool langsmith \
+      --issuer-uri https://api.smith.langchain.com \
+      --allowed-audiences langsmith-bulk-export \
+      --attribute-mapping 'google.subject=assertion.sub' \
+      --attribute-condition "assertion.sub == 'ws:<workspace_id>:identity:<identity_id>'"
+    ```
+
+    该提供方的资源名称为 `//iam.googleapis.com/projects/<project_number>/locations/global/workloadIdentityPools/langsmith/providers/langsmith`。
+
+1. 向该身份的 subject 授予访问权限。你可以直接向该 subject 授予功能所需的角色：
+
+    ```text
+    principal://iam.googleapis.com/projects/<project_number>/locations/global/workloadIdentityPools/langsmith/subject/ws:<workspace_id>:identity:<identity_id>
+    ```
+
+    或者将这些角色授予某个服务账号，并让该 subject 模拟（impersonate）该服务账号：
+
+    ```bash
+    gcloud iam service-accounts add-iam-policy-binding <service_account_email> \
+      --role roles/iam.workloadIdentityUser \
+      --member "principal://iam.googleapis.com/projects/<project_number>/locations/global/workloadIdentityPools/langsmith/subject/ws:<workspace_id>:identity:<identity_id>"
+    ```
+
+IAM 绑定的变更可能需要几分钟才能生效。
+
+## 自托管部署 {#self-hosted-deployments}
+
+当签名密钥集在 Ed25519 密钥之后包含至少 2048 位的 RS256 RSA 密钥时，自托管的 LangSmith 才会签出站身份令牌。请在 Helm chart 中通过 `config.signingJwks` 配置密钥集，或在 `config.existingSecretName` 中通过 `langsmith_signing_jwks` 键配置。参见 [Kubernetes 设置](/langsmith/kubernetes)。如果没有该密钥，出站身份 API 将不可用，使用工作负载身份的功能会返回 `Workload identity is not configured on this deployment.`。
+
+Google 必须能够验证这些令牌。你可以将签发者的 `/.well-known/openid-configuration` 和 `/.well-known/jwks.json` 暴露到互联网，或者使用 `--jwk-json-path` 将公钥集上传到提供方，并将 `--issuer-uri` 设置为该签发者。如果使用上传的密钥集，每次密钥轮换后都要上传新的公钥。
+
+部署环境必须能够访问 `https://sts.googleapis.com`；在模拟服务账号时，还必须能够访问 `https://iamcredentials.googleapis.com`。
