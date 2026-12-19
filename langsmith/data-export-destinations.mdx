@@ -17,7 +17,8 @@ destination 是一个具名配置，用来告诉 LangSmith 应该把导出的 tr
 - AWS S3 与 GCS 所需的 bucket [权限](#permissions-required)。
 - 如何通过 API [创建 destination](#create-a-destination)，包括 provider 专属示例和凭证选项。
 - 如何在不重建 destination 的前提下[轮换 destination 凭证](#rotate-destination-credentials)。
-- 如何在静态凭证与 AWS IAM 角色扮演之间[切换认证模式](#switch-authentication-mode)。
+- 如何[使用 workload identity 认证到 GCS](#authenticate-to-gcs-with-workload-identity)，而不使用 HMAC 密钥。
+- 如何在静态凭证、AWS IAM 角色扮演和 GCS workload identity 之间[切换认证模式](#switch-authentication-mode)。
 - 如何[删除 bulk export 从未使用过的 destination](#delete-a-destination)。
 - 如何[排查 destination 错误](#debug-destination-errors)。
 
@@ -201,6 +202,8 @@ curl --request POST \
 ```
 
 更多信息请参阅 [Google documentation](https://cloud.google.com/storage/docs/interoperability#xml_api)
+
+要在不使用 HMAC 密钥的情况下导出到 GCS，请使用 [workload identity](#authenticate-to-gcs-with-workload-identity)，而不是 `credentials`。
 
 ### 使用 virtual-hosted style addressing 的兼容 S3 bucket
 
@@ -529,18 +532,71 @@ data plane 的 app service account 会像在 GCP 托管的 SaaS 上一样，通�
 
 该角色的最长会话时长必须为 12 小时。
 
+## 使用 workload identity 认证到 GCS {#authenticate-to-gcs-with-workload-identity}
+
+<Note>
+GCS workload identity 不适用于 BYOC 部署。
+</Note>
+
+Workload identity 让 LangSmith 无需 HMAC 密钥即可导出到 GCS bucket。destination 指定一个[出站身份](/langsmith/outbound-identities)，Google Cloud Workload Identity Federation 会将该身份的短期令牌交换为 Google 访问令牌。LangSmith 不会为该 destination 存储 Google 凭证。
+
+1. [创建出站身份](/langsmith/outbound-identities#create-an-outbound-identity)。每个 destination 使用一个身份；如果设置了 `allowed_urls`，请包含 `https://sts.googleapis.com`，并且不要将该身份限制为仅供 agents 使用。
+1. [在 Google Cloud 中信任该身份](/langsmith/outbound-identities#trust-an-identity-from-google-cloud)。
+1. 向该身份的 subject 或它所模拟的 service account 授予 bucket 写权限：
+
+    ```bash
+    gcloud storage buckets add-iam-policy-binding gs://<bucket> \
+      --role roles/storage.objectCreator \
+      --member "principal://iam.googleapis.com/projects/<project_number>/locations/global/workloadIdentityPools/langsmith/subject/ws:<workspace_id>:identity:<identity_id>"
+    ```
+
+    添加 `roles/storage.objectViewer`，以便 LangSmith 读取每个导出文件的大小，详见 [GCS 权限](#google-cloud-storage-gcs-permissions)。
+
+1. 按照下文所述创建 destination。
+
+### 创建 destination
+
+在 `config` 中传入 `gcp_workload_identity_provider` 和 `outbound_identity_id`，而不是 `credentials`。provider 的值是以 `//iam.googleapis.com/` 开头的资源名称。将 `endpoint_url` 设为 `https://storage.googleapis.com`。只有配置了身份模拟时才添加 `gcp_service_account_email`：
+
+```bash
+curl --request POST \
+  --url 'https://api.smith.langchain.com/api/v1/bulk-exports/destinations' \
+  --header 'Content-Type: application/json' \
+  --header 'X-API-Key: YOUR_API_KEY' \
+  --header 'X-Tenant-Id: YOUR_WORKSPACE_ID' \
+  --data '{
+    "destination_type": "s3",
+    "display_name": "My GCS Destination",
+    "config": {
+      "bucket_name": "my_bucket",
+      "prefix": "data_exports",
+      "endpoint_url": "https://storage.googleapis.com",
+      "gcp_workload_identity_provider": "//iam.googleapis.com/projects/<project_number>/locations/global/workloadIdentityPools/langsmith/providers/langsmith",
+      "outbound_identity_id": "<identity_id>",
+      "gcp_service_account_email": "langsmith-export@my-project.iam.gserviceaccount.com"
+    }
+  }'
+```
+
+`gcp_workload_identity_provider` 和 `outbound_identity_id` 必须同时设置，且不能与 `credentials` 或 `aws_role_arn` 一起使用。由于 GCS endpoint 不包含 bucket 名，destination 必须设置 `bucket_name`，并将 `include_bucket_in_prefix` 保持为默认值 `true`。与其他 destinations 一样，LangSmith 会在保存 destination 之前写入一个测试文件。
+
+### 自托管部署 {#self-hosted-deployments}
+
+自托管部署需要完成[出站身份：自托管部署](/langsmith/outbound-identities#self-hosted-deployments)中的设置，还必须能够访问 `https://storage.googleapis.com`。
+
 ## 切换认证模式
 
-在不重建 destination 的情况下，将现有 destination 在静态凭证与 [AWS IAM 角色扮演](#authenticate-with-an-aws-iam-role)之间切换。使用 `PATCH /api/v1/bulk-exports/destinations/{destination_id}`。
+在不重建 destination 的情况下，将现有 destination 在静态凭证、[AWS IAM 角色扮演](#authenticate-with-an-aws-iam-role)和 [GCS workload identity](#authenticate-to-gcs-with-workload-identity)之间切换。使用 `PATCH /api/v1/bulk-exports/destinations/{destination_id}`。
 
 [**Required permission**](/langsmith/organization-workspace-operations#bulk-exports)：`bulk-exports:manage`。
 
-LangSmith 支持两种互斥的模式：
+LangSmith 支持三种互斥的模式：
 
 - **静态凭证**（`credentials`）：一个 `access_key_id` 和 `secret_access_key`（临时凭证可附带可选的 `session_token`）。
 - **IAM 角色扮演**（`aws_role_arn`）：LangSmith 扮演指定的 AWS IAM 角色，因此不会存储静态凭证。
+- **GCS workload identity**（`gcp_workload_identity_provider` 和 `outbound_identity_id`，可选 `gcp_service_account_email`）：LangSmith 以出站身份认证到 GCS，因此不会存储静态凭证。
 
-要切换到 AWS IAM 角色扮演，请在 PATCH body 中提供 `aws_role_arn`。要切换到静态凭证，请提供 `credentials`。当任一字段存在且非空时，LangSmith 会清除另一个。
+请在 PATCH body 中提供且仅提供一种模式。LangSmith 会清除其他模式。
 
 切换之前，请确保新的认证配置对 destination bucket 具有写权限。LangSmith 会在保存前通过测试写入来验证配置。
 
@@ -574,6 +630,22 @@ curl --request PATCH \
       "access_key_id": "YOUR_NEW_ACCESS_KEY_ID",
       "secret_access_key": "YOUR_NEW_SECRET_ACCESS_KEY"
     }
+  }'
+```
+
+### 从 HMAC 密钥切换到 GCS workload identity
+
+先[设置 workload identity](#authenticate-to-gcs-with-workload-identity)，然后在 PATCH body 中提供 provider 和身份。这会清除已存储的 HMAC 密钥。destination 必须已设置 `bucket_name`，并将 `include_bucket_in_prefix` 设为 `true`。PATCH 无法更改这些字段，因此如果 bucket 名位于 `prefix` 中，请改为创建新的 destination。
+
+```bash
+curl --request PATCH \
+  --url 'https://api.smith.langchain.com/api/v1/bulk-exports/destinations/{destination_id}' \
+  --header 'Content-Type: application/json' \
+  --header 'X-API-Key: YOUR_API_KEY' \
+  --header 'X-Tenant-Id: YOUR_WORKSPACE_ID' \
+  --data '{
+    "gcp_workload_identity_provider": "//iam.googleapis.com/projects/<project_number>/locations/global/workloadIdentityPools/langsmith/providers/langsmith",
+    "outbound_identity_id": "<identity_id>"
   }'
 ```
 
@@ -665,6 +737,8 @@ aws s3 --endpoint-url=<endpoint_url> cp ./test.txt s3://<bucket-name>/tmp/test.t
 | Bucket is not valid                | 指定的 blob store bucket 无效。当 bucket 不存在，或你没有足够权限向 bucket 写入时，会抛出该错误。                                                                                                                                        |
 | Key ID you provided does not exist | 提供的 blob store 凭证无效。当用于认证的 access key ID 不是一个有效 key 时，就会出现该错误。                                                                                                                                                                |
 | Invalid endpoint                   | 提供的 endpoint_url 无效。当指定 endpoint 不是合法 endpoint 时，会出现该错误。仅支持兼容 S3 的 endpoint，例如 GCS 对应的 `https://storage.googleapis.com`、MinIO 对应的 `https://play.min.io` 等。如果使用 AWS，则应省略 endpoint_url。 |
+| GCP workload identity denied       | Google Cloud 或 LangSmith 拒绝了 destination 的 workload identity。请检查出站身份是否存在、已启用、未限制为仅供 agents 使用，以及在限制 URL 时是否允许 `https://sts.googleapis.com`。然后检查 provider 是否允许该身份的 audience，其 attribute condition 是否匹配 `ws:<workspace_id>:identity:<identity_id>`，以及 bucket 角色（或 service account 的 `roles/iam.workloadIdentityUser`）是否授予了该确切 subject。错误信息会包含原因，例如 `The given credential is rejected by the attribute condition.` |
+| Workload identity is not configured on this deployment | LangSmith 部署无法签署 workload identity 令牌。对于自托管部署，请参阅[自托管部署](#self-hosted-deployments)。 |
 | InvalidBucketName                  | 兼容 S3 的服务因 addressing style 不匹配而拒绝请求。某些服务要求使用 virtual-hosted style addressing。请在 destination config 中设置 `config_kwargs_s3: {"addressing_style": "virtual"}` 以解决该问题。 |
 
 ---
