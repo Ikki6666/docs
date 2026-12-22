@@ -1,0 +1,81 @@
+---
+title: 验证 agent access token
+sidebarTitle: 验证 agent access token
+description: 检查 LangSmith agent access token 的签名和 claims，并区分应用专属 token 与委托 token。
+---
+
+agent access token 是 LangSmith 向在 LangSmith 中运行的 agent 签发的一种短时效 JSON Web Token（JWT）。每个 token 都会指明对应的 agent，而委托 token 还会指明该 agent 所代表的用户。token 在 LangSmith 签发后最多 5 分钟过期。
+
+<Note>
+LangSmith 目前尚未签发委托 token。在此之前，所有 token 都是[应用专属 token](#tell-app-only-and-delegated-tokens-apart)。现在同时接受这两种形式，这样当委托 token 开始签发时，你的检查仍能正常工作。
+</Note>
+
+当你检查 agent access token，或在[审计日志事件](/langsmith/audit-logs-siem#find-agent-access-token-requests)中读取其 claims 时，请使用本页。
+
+## 获取签名密钥 {#get-the-signing-keys}
+
+LangSmith 在 `<LANGSMITH_ENDPOINT>/v1/agent-auth/.well-known/openid-configuration` 发布 discovery 文档。请将 `<LANGSMITH_ENDPOINT>` 替换为你所在[区域](/langsmith/cloud-regions#region-urls)的 API URL。该文档在 GCP US、EU 和 APAC 区域可用。
+
+从该文档中读取两个值：
+
+- `issuer`：每个 token 中 `iss` 的值。
+- `jwks_uri`：签名公钥的 URL，以 JSON Web Key Set（JWKS）形式提供。
+
+请保留一份密钥集副本。当 token 指明了你的副本中不存在的密钥 ID（`kid`）时，请重新获取密钥集。
+
+## 检查每个 token {#check-each-token}
+
+仅当 token 通过以下所有检查时才接受它：
+
+1. header 中的 `alg` 为 `RS256`，且 `typ` 为 `at+jwt`。
+2. header 中不包含 `jku`、`jwk` 或 `x5u` 参数。请根据 `kid` 从你的密钥集副本中取出密钥。
+3. 签名对该密钥有效。
+4. `iss` 等于 discovery 文档中的 `issuer`。
+5. `aud` 恰好包含一个值，且该值是你服务的 audience。
+6. `iat` 和 `exp` 均存在。`exp` 位于未来，且比 `iat` 最多晚 5 分钟。`iat` 不在未来；当 token 包含 `nbf` 时，它也不在未来。最多允许 1 分钟的时钟偏差。
+7. `jti` 和 `ls_proof` 均存在。
+8. `ls_ver` 为 `"1"`。
+9. claims 符合[区分应用专属 token 与委托 token](#tell-app-only-and-delegated-tokens-apart)中两种形式之一。
+10. token 中的各个 ID 相互一致，如[比较解析后的值](#compare-parsed-values)所述。
+
+LangSmith 使用相同的密钥为其他 token 签名，例如 agent 用于 AWS、Azure 和 Google Cloud 的 token。这些 token 的 `typ` 值绝不会是 `at+jwt`，因此 `typ` 检查会拒绝它们。
+
+## 区分应用专属 token 与委托 token {#tell-app-only-and-delegated-tokens-apart}
+
+`client_id` 始终指明 [agent environment](/langsmith/agent-environments)，格式为 `agent:<agent_uuid>:env:<environment>`，其中 environment 为小写。其他身份 claims 取决于 token 的形式，由 `ls_mode` 指明：
+
+| Claim | 应用专属 token | 委托 token |
+| --- | --- | --- |
+| `ls_mode` | `fixed_agent_identity` | `delegated` |
+| `sub` | 与 `client_id` 相同 | `user:<ls_user_id>` |
+| `act` | 不存在 | 一个对象，其 `sub` 与 `client_id` 相同 |
+| `ls_user_id` | 可选。该 run 所属的用户。 | 必需。该 agent 所代表的用户。 |
+| `ls_user_proof` | 不存在 | 必需。LangSmith 验证该用户的方式。 |
+
+如果 token 的 `ls_mode` 为其他任何值，或其 claims 与对应列不匹配，请拒绝该 token。
+
+读取 token 时：
+
+- **Agent**：从 `client_id` 读取 agent，并从 `ls_workspace_id` 读取其工作区。不要从 `sub` 读取 agent，因为在委托 token 中它存的是用户。
+- **User**：仅在委托 token 中才将 agent 视为代表某个用户行事，此时 `ls_mode` 为 `delegated` 且 `act` 存在。该用户是 `sub` 中 `user:` 之后的 ID，并且与 `ls_user_id` 一致。
+- **应用专属 token 中的 User**：`ls_user_id` 指明该 run 所属的用户。此类 token 不包含 `ls_user_proof`，因此不能证明该用户允许 agent 代表其行事。
+
+agent 用于 AWS、Azure 和 Google Cloud 的 token 从不代表用户行事。它们的 `sub` 始终指明 agent environment，因此基于 `sub` 进行匹配的信任策略可以继续正常工作。
+
+## 比较解析后的值 {#compare-parsed-values}
+
+按照 LangSmith 的方式比较 ID：先解析 UUID claim，然后根据解析后的值构建预期的文本。
+
+- **User**：将 `ls_user_id` 解析为 UUID。在委托 token 中，`sub` 等于 `user:` 后接该 UUID 的规范形式（小写并使用连字符）。
+- **Agent**：将 `ls_agent_uuid` 解析为 UUID。`client_id` 等于 `agent:<uuid>:env:<env>`，其中 UUID 采用规范形式，且 `ls_env` 的值为小写。
+
+---
+
+<div className="source-links">
+<Callout icon="terminal-2">
+    [Connect these docs](/use-these-docs) to your agent of choice via MCP for real-time answers.
+</Callout>
+<Callout icon="edit">
+    [Edit this page on GitHub](https://github.com/langchain-ai/docs/edit/main/src/langsmith/agent-access-tokens.mdx) or [file an issue](https://github.com/langchain-ai/docs/issues/new/choose).
+</Callout>
+</div>

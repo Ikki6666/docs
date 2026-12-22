@@ -19,37 +19,41 @@ from langsmith.sandbox import Sandboxes
 
 sandboxes = Sandboxes()
 
-with sandboxes.sandbox() as sb:
-    sb.run("python -c \"open('/app/report.csv','w').write('a,b\\n1,2\\n')\"")
+sb = sandboxes.create_sandbox()
+sb.write("/tmp/report.csv", "a,b\n1,2\n")
 
-    link = sb.generate_download_url("/app/report.csv")
-    print(link.download_url)
+link = sb.generate_download_url("/tmp/report.csv", expires_in_seconds=3600)
+print(link.download_url)
 ```
 
-之后任何人都可以在无凭据的情况下抓取它：
+任何持有该 URL 的人都可以在不需要 LangSmith 凭据的情况下抓取该文件：
 
 ```bash
 curl -LO "<download_url>"
 ```
 
+请保留 sandbox 直到接收方完成下载，然后调用 `sb.delete()` 进行清理。`sandboxes.sandbox()` 上下文管理器会在代码块退出时删除 sandbox，此后发往 LangSmith 的新请求将无法抓取该文件。
+
 ## 链接固定到什么内容
 
-token 编码了 sandbox、tenant、确切的文件路径和响应头，因此链接无法被编辑成指向其他文件或其他 sandbox。每个链接只服务一个确切的路径。
+在 LangSmith Cloud 上，生成新链接会将文件复制到存储中。请在生成链接前完成文件写入。文件大小不得超过 512 MiB。
 
-链接固定的是该路径，而不是文件的快照。生成链接时，文件本身不会被捕获或复制。
+即使你覆盖或删除了源文件，链接提供的仍是该不可变副本。要分享更新后的内容，请先完成写入，再为同一路径生成新链接。生成新链接不会使旧链接失效。
 
-<Warning>
-生成链接之后不要修改该文件。之后对该路径的写入可能会也可能不会反映在链接提供的内容中，因此请在链接的有效期内把文件当作不可变的。当内容变化时，请写入一个新文件并为它生成新的链接。
-</Warning>
+链接使用 sandbox 服务域名，而不是 LangSmith API 主机。下载的内容与你的 LangSmith session 相互隔离。
 
-链接从 sandbox 服务域名（sandbox 自己的主机）提供，绝不会从 LangSmith API 主机提供。因此，下载的内容与你的 LangSmith session 是隔离的。
+### 旧版签名链接与自托管部署 {#legacy-signed-links-and-self-hosted-deployments}
+
+当抓取请求到达 LangSmith 时，已有的签名链接会读取原始路径上的当前文件并唤醒已停止的 sandbox。生成签名链接不会唤醒它。在接收方仍需要该链接期间，请避免更改或删除该文件。要通过签名链接分享更新，请写入新路径并为该路径生成链接。
+
+未配置下载副本存储的自托管部署在配置 download links 后会使用签名链接。
 
 ## 创建链接
 
 <CodeGroup>
 
 ```python Python
-# Never expires
+# No time-based expiry
 link = sb.generate_download_url("/app/report.csv")
 
 # Expires in an hour
@@ -63,11 +67,11 @@ link = sb.generate_download_url(
 )
 
 print(link.download_url)
-print(link.expires_at)  # None when the link never expires
+print(link.expires_at)  # None when no expiry is set
 ```
 
 ```ts TypeScript
-// Never expires
+// No time-based expiry
 let link = await sandbox.generateDownloadURL("/app/report.csv");
 
 // Expires in an hour
@@ -82,7 +86,7 @@ link = await sandbox.generateDownloadURL("/app/page.html", {
 });
 
 console.log(link.download_url);
-console.log(link.expires_at); // null when the link never expires
+console.log(link.expires_at); // null when no expiry is set
 ```
 
 </CodeGroup>
@@ -105,9 +109,10 @@ const link = await sandboxes.generateDownloadURL("my-sandbox", "/app/report.csv"
 
 | Option | Default | Effect |
 |--------|---------|--------|
-| `expires_in_seconds` | 省略时链接永不过期 | 链接的有效期（秒） |
-| `content_type` | 根据文件扩展名推断 | 链接响应时使用的 `Content-Type` |
-| `content_disposition` | `attachment` | `attachment` 下载文件；`inline` 在浏览器中渲染 |
+| `expires_in_seconds` | 无基于时间的过期 | 从 LangSmith 存储副本（或生成旧版签名链接）时起计算的秒数 |
+| `content_type` | `application/octet-stream` | 链接响应时使用的 `Content-Type` |
+| `content_disposition` | `attachment` | `attachment` 提示下载；`inline` 让浏览器显示支持的内容类型 |
+| `csp_sandbox_flags`（仅 REST） | 省略，采用最严格的策略 | 放宽响应 Content Security Policy sandbox 中的特定限制。例如，`["allow-same-origin"]` 允许文档使用其下载源。 |
 
 ## 通过 CLI 创建链接
 
@@ -119,6 +124,7 @@ langsmith sandbox generate-download-url my-sandbox --path /app/report.csv
 langsmith sandbox generate-download-url my-sandbox \
   --path /app/page.html \
   --expires-in-seconds 3600 \
+  --content-type text/html \
   --content-disposition inline
 ```
 
@@ -132,12 +138,12 @@ curl -X POST \
   -d '{"path": "/app/report.csv", "expires_in_seconds": 3600}'
 ```
 
-响应：
+存储副本的 `200` 响应示例。请将 `token` 视为不透明字符串：
 
 ```json
 {
-  "download_url": "https://{sandbox-id}--dl.smithbox.dev/ey...",
-  "token": "ey...",
+  "download_url": "https://a-k3j5h2g7f6d4s.smithbox.dev/Xy3_Kp9QzL2mN8aB",
+  "token": "Xy3_Kp9QzL2mN8aB",
   "expires_at": "2026-04-08T15:30:00Z"
 }
 ```
@@ -148,31 +154,28 @@ curl -X POST \
 
 ## 抓取链接
 
-支持 `GET` 和 `HEAD`，以及 `Range`（用于可续传和部分下载）、`If-Range` 和 `If-None-Match`。不需要也不接受任何 headers、query string 或 body。
+使用 `GET` 下载文件，或使用 `HEAD` 检查响应头。链接支持 `Range`（用于部分下载）、`If-Range` 和 `If-None-Match`。你不需要 API key、query string 或请求体。
 
-抓取链接会**唤醒已停止的 sandbox**，因此 idle stop 之后的第一个请求耗时与启动相当。生成链接时 sandbox 不需要处于运行状态。
+为存储副本生成链接时会唤醒已停止的 sandbox 以读取源文件。抓取该副本不会唤醒 sandbox。
 
 ## 安全注意事项
 
 <Warning>
-Download link 是嵌入在 URL 中的 bearer 凭据。任何获得它的人都可以在链接过期之前读取那一个文件。把链接当作密码对待：通过你信任的渠道发送，并且对任何敏感内容优先使用较短的 `expires_in_seconds`。
+Download link 是嵌入在 URL 中的 bearer 凭据。任何获得它的人都可以在链接有效期内读取该文件。把链接当作密码对待：通过你信任的渠道发送，并在创建时为敏感文件设置较短的 `expires_in_seconds`。
 </Warning>
 
-- **链接无法被撤销。** 已生成的链接在过期之前一直有效，即使创建它的 API key 被删除或失去 `sandboxes:exec` 也是如此。在需要时请设置过期时间。
-- **链接随 sandbox 一起失效。** 删除 sandbox 会使指向它的所有链接失效。
-- **文件不能变化。** 链接固定到某个路径，因此生成链接之后对该路径的写入可能会也可能不会反映在链接提供的内容中。
-- **Guest headers 会被丢弃。** 响应会根据 content、range 和 validator headers 的白名单重建。sandbox 内部代码设置的 cookies 或其他 headers 绝不会被转发。
-- **渲染的内容是被沙箱化的。** 每个响应都带有 `X-Content-Type-Options: nosniff` 和 `Content-Security-Policy: sandbox`，因此以 `content_disposition=inline` 提供的文件在渲染时不具备任何能力，也无法访问你的 LangSmith session。
+- **没有针对单个链接的撤销机制。** 删除 API key 或移除其 `sandboxes:exec` 权限不会使该 API key 已生成的链接失效。删除源文件也不会使指向存储副本的链接失效。
+- **删除 sandbox 会使链接失效。** sandbox 删除完成后，发往 LangSmith 的新请求将无法抓取其下载内容。浏览器和共享缓存仍可能提供缓存的响应。过期和删除都不会收回已下载的副本。链接过期控制的是访问权限，而不是存储的字节何时被删除。
+- **响应隔离。** LangSmith 不会转发 cookies 或其他任意 guest headers。下载响应使用 `X-Content-Type-Options: nosniff`。默认情况下，无论 disposition 如何，下载响应都会包含带有 `sandbox` 指令的 Content Security Policy。同一 sandbox 的存储副本共享一个下载源。如果你在 `csp_sandbox_flags` 中设置了 `allow-same-origin`，请为不能共享浏览器存储的文件使用不同的 sandboxes。
 
 ## Download links 与其他文件访问方式
 
 | | Download links | `read()` | [Service URLs](/langsmith/sandbox-service-urls) |
 |---|---|---|---|
 | **需要凭据** | 无 | Workspace API key | Service token 或浏览器 cookie |
-| **范围** | 一个文件，一个路径 | 任意文件 | sandbox 中的任意 HTTP 服务 |
-| **sandbox 必须在运行** | 否（抓取会唤醒它） | 否（按需唤醒） | 否（抓取会唤醒它） |
+| **范围** | 一个已存储的文件副本（签名链接为一个当前路径） | 任意文件 | sandbox 中的任意 HTTP 服务 |
+| **是否会唤醒已停止的 sandbox** | 存储副本：生成时唤醒，抓取时不唤醒。签名链接：在 LangSmith 收到抓取请求时唤醒，生成时不唤醒 | 是，读取时唤醒 | 是，抓取时唤醒 |
 | **可分享** | 是 | 否 | 是 |
-| **过期前可撤销** | 否 | 是（轮换 key） | 否 |
 
 使用 download link 把单个文件交给外部消费方。使用 `read()` 把文件字节拉取到你自己的代码中。使用 service URL 访问 sandbox 内部运行的 HTTP 服务器。
 
@@ -180,11 +183,12 @@ Download link 是嵌入在 URL 中的 bearer 凭据。任何获得它的人都�
 
 | Error | Cause | Fix |
 |-------|-------|-----|
-| **生成时返回 `501`** | 此 deployment 未配置 download links | 自托管 deployment 需要配置 sandbox 服务域名；请参阅 [Sandbox service URLs](/langsmith/sandbox-service-urls) |
-| **抓取时返回 `403`** | 链接过期、被篡改，或在错误的主机上被使用 | 生成新链接；逐字复制 URL |
-| **抓取时返回 `404`** | 该路径下已不存在该文件 | 链接固定到路径，而不是文件内容。为存在的路径生成链接 |
-| **浏览器下载而不是渲染** | 默认 disposition 是 `attachment` | 使用 `content_disposition="inline"` 和显式的 `content_type` 生成 |
-| **内容过期或不完整** | 链接生成之后文件被写入或替换 | 不要修改链接指向的文件。写入新文件并生成新链接 |
+| **为存储副本生成链接时返回 `400`** | 路径不存在、是目录，或指向大于 512 MiB 的文件 | 使用指向现有文件的绝对路径，且文件不超过大小上限 |
+| **生成链接时返回 `501`** | 此 deployment 未配置 download links | 自托管 deployment 需要配置 sandbox 服务域名。请参阅[启用 service URLs](/langsmith/enable-self-hosted-sandboxes#optional-enable-service-urls) |
+| **抓取时返回 `403`** | URL 无效或已过期，或删除 sandbox 移除了存储副本 | 逐字复制 URL。如果链接不再有效，请从现有 sandbox 生成新链接 |
+| **使用签名链接抓取时返回 `404`** | 文件或 sandbox 已不存在 | 为现有的文件和 sandbox 生成链接 |
+| **浏览器下载而不是渲染** | 默认 disposition 是 `attachment` | 使用 `content_disposition="inline"` 和显式的 `content_type` 生成链接 |
+| **链接显示旧内容或不完整内容** | LangSmith 在更新之前或写入完成之前复制了文件 | 等待写入完成，然后生成并分享新链接。对于旧版签名链接，请使用新的文件路径 |
 
 ---
 
