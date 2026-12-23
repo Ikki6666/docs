@@ -79,7 +79,6 @@ import { AzureChatOpenAI } from "@langchain/openai"
 
 const llm = new AzureChatOpenAI({
     model: "gpt-6.1-sol",
-    temperature: 0,
     maxTokens: undefined,
     maxRetries: 2,
     azureOpenAIApiKey: process.env.AZURE_OPENAI_API_KEY, // In Node.js defaults to process.env.AZURE_OPENAI_API_KEY
@@ -167,7 +166,6 @@ const llmWithManagedIdentity = new AzureChatOpenAI({
 import { AzureChatOpenAI } from "@langchain/openai";
 
 const llmWithDifferentDomain = new AzureChatOpenAI({
-  temperature: 0.9,
   azureOpenAIApiKey: "<your_key>", // In Node.js defaults to process.env.AZURE_OPENAI_API_KEY
   azureOpenAIApiDeploymentName: "<your_deployment_name>", // In Node.js defaults to process.env.AZURE_OPENAI_API_DEPLOYMENT_NAME
   azureOpenAIApiVersion: "<api_version>", // In Node.js defaults to process.env.AZURE_OPENAI_API_VERSION

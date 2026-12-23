@@ -7,11 +7,13 @@ import LLMGatewayBetaNote from '/snippets/langsmith/llm-gateway-beta-note.mdx';
 
 <LLMGatewayBetaNote />
 
-支出策略为某个特定范围（组织、用户组、工作区、用户或 API key）定义了一个时间窗口（按月、按周、按日或按小时）内的成本上限。当该窗口内记录的支出达到上限后，[LLM Gateway](/langsmith/llm-gateway) 会阻止后续请求，并返回一个会指明拦截策略的 `402` 响应：
+支出策略为组织、用户组、工作区、用户或 API key 限制成本。上限可按循环窗口或[自定义周期](#custom-periods)生效。[LLM Gateway](/langsmith/llm-gateway) 可以返回一个指明拦截支出的策略的 `402` 响应：
 
 ```json
 {"type":"error","error":{"message":"request blocked by gateway policies: <POLICY_NAME>"}}
 ```
+
+如果支出策略阻止了请求，请同时检查已记录的用量和配置的日期。要么是已达到上限，要么是没有适用的自定义周期处于开放状态。即使记录的支出为零，已关闭的周期也可能阻止请求。
 
 gateway 会在请求完成后记录该请求的成本。跨越上限的那个请求仍会成功，只有之后的请求才会被阻止，因此一个窗口内的支出可能超过上限。如果多个请求几乎同时发出，它们可能都在第一个请求被记录之前通过，所以超出的金额可能超过一个请求的成本。
 
@@ -42,9 +44,18 @@ gateway 会优先评估最宽的范围。更窄的范围只能收紧在更宽范
 1. **沿某个维度求和后的总上限：** 某个范围的总 cap。例如：“这个工作区的总支出每月不能超过 5,000 美元。”
 2. **对该维度中每个成员设置默认上限：** 一个默认基础限制，会施加到范围内的每个用户组、工作区、API key 或用户，除非被更具体的策略覆盖。用户组默认策略会为每个用户组提供各自共享的预算。例如：“该工作区中的每个 API key 默认每月上限为 200 美元。”gateway 会在某个成员首次发送请求时为其创建子策略，由该子策略按默认值跟踪该成员的支出。若要为某个成员设置不同的限制，请为该成员创建一条策略。它会替换该成员的默认值，可以设置更高或更低的限制，但不会解除更宽范围设定的上限。
 
+## 特定 provider 的限制 {#provider-specific-limits}
+
+支出策略中的每条限制都有一个 **Model provider** 选择，决定哪些请求计入其中：
+
+- **All**（默认）：计入发往每个 provider 的请求，包括使用 [Gateway Credits](/langsmith/llm-gateway-credits) 付费的托管模型。只有当 [Anthropic OAuth 支出统计](#count-anthropic-oauth-spend)开启时，Claude 订阅请求才会计入。
+- **特定 provider**：只计入使用你工作区自己的 provider key（BYOK）发往该 provider 的请求。Gateway Credits 和 Claude 订阅请求永远不会计入特定 provider 的限制。
+
+要查看某个请求由哪种凭证付费，请参见 [LLM Gateway trace](/langsmith/llm-gateway-traces)中的 `gateway.credential_source` 属性。在策略表单中，每条限制针对 **All** 或单个 provider。通过 API，一条限制可以列出多个共享同一上限的 provider。请参见[通过 API 配置限制](#configure-limits-through-the-api)。
+
 ## 时间窗口周期
 
-时间窗口决定支出相对于上限累计的周期。每个窗口结束时，已记录的支出会重置为零：
+支出在时间窗口内相对于上限累计。对于循环限制，计入上限的支出会在每个新窗口开始时重置：
 
 | 周期 | 重置时机 | 适用场景 |
 | --- | --- | --- |
@@ -54,14 +65,26 @@ gateway 会优先评估最宽的范围。更窄的范围只能收紧在更宽范
 | **Hourly** | 每小时整点 | 快速捕获失控 agent |
 
 <Tip>
-你可以对同一范围应用多个时间窗口。例如，一个工作区可以同时拥有每月 5,000 美元上限和每天 500 美元上限。这些限制会独立执行。
+你可以对同一范围应用多个循环限制。例如，一个工作区可以同时拥有每月 5,000 美元上限和每天 500 美元上限。在适用的[自定义周期](#custom-periods)之间存在间隔时，这两项上限都不会让请求继续通过。
 </Tip>
+
+### 自定义周期 {#custom-periods}
+
+自定义周期限制固定日期之间的支出，例如一个学期的开始和结束日期。在策略表单中，两个日期都是包含在内的，并使用 UTC。每个周期最长可跨三年，并拥有自己的上限。
+
+在每条策略内，gateway 会按 [provider 选择](#provider-specific-limits)对自定义周期分组：**All** 限制组成一组，针对同一个或同一组 provider 的限制组成另一组。要允许新请求通过，每个适用于该请求且配置了自定义周期的分组都必须至少有一个开放周期。某条策略中的开放周期不能覆盖另一条策略中的间隔。即使循环限制仍有预算，间隔也会阻止新请求。gateway 会独立执行每个开放周期以及任何适用的循环上限。
+
+例如，如果你的 **All** 限制配置了自定义周期且没有任何一个处于开放状态，那么即使某个 OpenAI 周期处于开放状态，gateway 也会阻止 OpenAI BYOK 请求。
+
+关闭周期不会中断已在进行的请求。gateway 会在请求完成时（而不是开始时）将每个请求的成本计入当时所有适用的开放自定义周期。如果请求完成时没有适用的开放自定义周期，则不会有任何周期计入该成本。重叠的周期不会合并为更大的预算。
 
 ## 创建支出策略
 
 <Warning>
 创建和管理策略需要 `organization:gateway:manage` 权限。Organization Admins 和 Organization Operators 默认拥有该权限。各组织角色的具体权限请参见[组织角色](/langsmith/rbac#organization-roles)。选择用户组还需要 `organization:user-groups:read`；关于可用性和设置，请参见[用户组](/langsmith/user-groups)。
 </Warning>
+
+**Custom period…** 选项在 LangSmith Cloud 上可用。在自托管部署中，只有当部署的 gateway 支持自定义周期时才会显示。
 
 若要创建支出策略：
 
@@ -70,29 +93,43 @@ gateway 会优先评估最宽的范围。更窄的范围只能收紧在更宽范
 1. 在 **Policy type** 下选择 **Spend limit**。
 1. 定义 **Scope** 以及策略适用的主体。
 1. （可选）若要设置默认限额，请勾选 **Separate limits by custom header** 并输入 header 名称，例如 `Customer-Id`，让每个 subject 与 header 值的组合拥有独立的限额。请求会以 `X-Gateway-Customer-Id` 发送该 header。更多信息请参见[按 header 拆分默认限额](/langsmith/llm-gateway-header-policies#separate-a-default-limit-by-header)。
-1. 以美元设置 **Spend limit**，并设置 **Period**（monthly、weekly、daily 或 hourly）。
+1. 以美元设置 **Spend limit**，并选择 **Period**。对于固定日期范围，请选择 **Custom period…**，选择开始和结束日期，然后点击 **Apply**。
+1. 设置 **Model provider**。保留 **All**（默认值）以计入发往每个 provider 的请求，或选择某个 provider 以仅计入发往该 provider 的 BYOK 请求。更多信息请参见[特定 provider 的限制](#provider-specific-limits)。
+1. （可选）点击 **Add additional limit**，在同一条策略中设置另一个上限。每条限制都有自己的周期和 model provider 选择。
 1. （可选）对于按用量计费的 Claude 订阅，请[启用 Anthropic OAuth 支出统计](#count-anthropic-oauth-spend)。
 1. 点击 **Create policy**。
 
-策略会立即生效。Gateway 会在每个入站请求上评估它们，执行延迟低于 1 秒。
+策略会立即生效。Gateway 会在每个入站请求上评估它们，执行延迟低于 1 秒。当你在策略表单中创建一个开始日期为过去时间的新策略时，它不会计入该策略创建之前的支出。
+
+一条策略最多支持 12 条限制。对于相同的 provider 选择，每个循环周期或确切的日期范围最多只能添加一条限制。如果你为某个循环周期设置了 **All** 上限，该周期的特定 provider 上限之和不得超过 **All** 上限。对于自定义限制，如果各特定 provider 上限之和超过 **All** 上限，即使日期范围不同，gateway 也可能会拒绝该策略。
+
+要延长计划，请编辑现有策略，保留其当前限制，然后点击 **Add additional limit**。创建匹配条件相同的策略可能会替换现有配置。要获得不间断的访问，请使用相同的 **Model provider** 选择，并在当前周期结束的次日开始下一个周期。
 
 <Tip>
 支出策略也可以使用自定义请求 header，为每个终端客户、租户或成本中心提供独立的上限，而无需为每个值单独发放 API key。更多信息请参见[基于 header 的策略](/langsmith/llm-gateway-header-policies)。
 </Tip>
 
+### 通过 API 配置限制 {#configure-limits-through-the-api}
+
+使用[创建 gateway 策略](/langsmith/smith-api/gateway-policies/create-a-gateway-policy)或[更新 gateway 策略](/langsmith/smith-api/gateway-policies/update-a-gateway-policy)。如果不包含 provider 选择，新配置使用 `config.version` `2`。如果任意限制包含非空的 `providers` 列表，请使用 `3`，并在编辑现有的版本 `3` 配置时保持为 `3`。
+
+要将限制限定为特定 provider，请在 `config.limits` 中该条目上设置 `providers`。使用 `openai` 这样的 provider ID，而不是显示名称。列表中的所有 provider 共享同一上限。对于 **All** 限制，请省略 `providers`。
+
+将所有限制都放在 `config.limits` 中。如果要转换单限制配置，请把 `window` 和 `limit_usd` 移入限制条目，而不是直接保留在 `config` 下。对于每条自定义限制，请将 `window` 设为 `custom`，并提供 `limit_usd`、`start_time`（包含）和 `end_time`（不包含）。两个时间戳都必须是位于 UTC 整点边界的 RFC 3339 时刻，并且结束时间必须晚于开始时间。要包含表单中显示的最后一天整天，请将 `end_time` 设为次日开始时的 UTC 零点。
+
 ## 统计 Anthropic OAuth 支出 {#count-anthropic-oauth-spend}
 
-默认情况下，gateway 不会把计入 [Claude 订阅](/langsmith/llm-gateway-coding-agents#use-claude-subscription-oauth) 的请求纳入支出上限和 **Usage** 标签页。对于按用量计费的订阅，请打开支出策略表单，并在 **Advanced** > **Subscription settings** 下开启 **Count Anthropic OAuth spend**。对于固定费率的订阅，请保持关闭。
+默认情况下，gateway 不会把计入 [Claude 订阅](/langsmith/llm-gateway-coding-agents#use-claude-subscription-oauth) 的请求纳入支出策略检查（包括自定义周期日期检查）和 **Usage** 标签页。对于按用量计费的订阅，请打开支出策略表单，并在 **Advanced** > **Subscription settings** 下开启 **Count Anthropic OAuth spend**。对于固定费率的订阅，请保持关闭。
 
 <Note>
-如果任意一条匹配的支出上限开启了这个设置，gateway 就会把该请求计入每一条匹配的支出上限，包括未开启该设置的上限。
+如果任意一条支出策略匹配该请求并开启了这个设置，gateway 就会执行所有适用的 **All** 限制，包括它们的自定义周期。这也包括未开启该设置的策略上的 **All** 限制。特定 provider 的限制（包括 Anthropic 限制）永远不会计入 Claude 订阅请求。若要限制订阅支出，请使用 **All** 限制。
 </Note>
 
-被计入的请求与其他请求受到同样的限制：一旦达到某条匹配的上限，gateway 就会用 `402` 响应阻止后续的订阅请求。它们的成本也会出现在 **Usage** 中。Anthropic 仍然会向该订阅收费。
+当某条 **All** 限制计入订阅请求时，其成本也会出现在 **Usage** 中。Anthropic 仍然会向该订阅收费。
 
 ## 查看支出
 
-在 **Policies** 标签页中，**Usage** 列会显示支出金额（美元）及其占每条上限的百分比。选择列标题可按已使用上限的百分比对策略排序。若要仅列出 spend limit，请按类型筛选表格。
+在 **Policies** 标签页中，检查 **Model provider** 列，确认每条 spend limit 的 provider 选择。**Usage** 列会显示支出金额（美元）及其占每条上限的百分比。选择列标题可按已使用上限的百分比对策略排序。若要仅列出 spend limit，请按类型筛选表格。
 
 表格会隐藏当前窗口内没有支出的[子策略](#defaults-vs-granular-policies)。若要显示它们，请选择 **Show _N_ unused child policies**。
 

@@ -21,18 +21,19 @@ Provider 认证是 [LLM Gateway](/langsmith/llm-gateway) 代表你调用 model p
 | 来源 | 谁持有凭证 | 谁为该调用计费 | 设置 |
 | --- | --- | --- | --- |
 | 你的 provider key | LangSmith，作为工作区 secret | provider，计入你的 account | [添加 provider key](#添加-provider-key) |
+| Workload identity federation | 没有持有者。provider 信任由 LangSmith 签发的 token | provider，计入你的 account | [使用 workload identity federation](#use-workload-identity-federation) |
 | [模型配置](/langsmith/llm-gateway-model-configurations)（`custom/<name>`） | LangSmith，作为该配置指定的 secret | provider，计入你的 account | 创建该配置 |
 | [Gateway Credits](/langsmith/llm-gateway-credits) | LangChain | LangSmith，计入你的 LangSmith account | 无需 provider 凭证 |
 | [Claude 订阅](/langsmith/llm-gateway-coding-agents#use-claude-subscription-oauth) | 用户的 Claude Code 登录信息，随每个请求发送 | Anthropic，计入用户的订阅 | 仅限 Claude Code |
 
 gateway 会从请求中选择来源：
 
-- **Model ID**：`<provider>/<model>` ID（例如 `anthropic/claude-opus-5`）会使用你为该 provider 配置的 provider key。`custom/<name>` ID 会使用该配置的 secret。[Gateway Credits](/langsmith/llm-gateway-credits#available-models) 上列出的托管模型 ID（例如 `moonshotai/kimi-k3`）会使用 Gateway Credits。
+- **Model ID**：`<provider>/<model>` ID（例如 `anthropic/claude-opus-5`）会使用你为该 provider 配置的 workload identity 或 provider key。`custom/<name>` ID 会使用该配置的 secret。[Gateway Credits](/langsmith/llm-gateway-credits#available-models) 上列出的托管模型 ID（例如 `moonshotai/kimi-k3`）会使用 Gateway Credits。
 - **Claude 订阅**：当请求携带 Anthropic OAuth token 时，gateway 会将其转发给 Anthropic，并且不会加载工作区的 `ANTHROPIC_API_KEY`。
 
 ## 添加 provider key
 
-gateway 会从调用方 API key 所属工作区的 secrets 中读取 provider key。每个需要调用某个 provider 的工作区，都需要拥有该 provider key 的一份自己的副本。对于 `<provider>/<model>` 调用，gateway 不会回退到组织 secrets。组织 secrets 仅适用于[组织范围的模型配置](/langsmith/llm-gateway-model-configurations)。
+gateway 会从调用方 API key 所属工作区的 secrets 中读取 provider key。每个需要调用某个 provider 的工作区，都需要拥有该 provider key 的一份自己的副本。对于 `<provider>/<model>` 调用，gateway 不会回退到组织 provider key。组织 secrets 仅适用于[组织范围的模型配置](/langsmith/llm-gateway-model-configurations)以及[为组织设置的 workload identity](#use-workload-identity-federation)。
 
 添加 provider key 需要在该工作区中[拥有管理 secrets 的权限](/langsmith/workspace-secrets#required-permission)。请[添加工作区 secret](/langsmith/workspace-secrets#add-a-secret)，并在 **Provider** 下选择该 provider，以填入 secret 名称。
 
@@ -40,26 +41,68 @@ gateway 会读取以下 secret 名称：
 
 | Provider | Secret name |
 | --- | --- |
-| Anthropic | `ANTHROPIC_API_KEY` |
-| AWS Bedrock | `AWS_IAM_ROLE_ARN`、access keys 或 `AWS_BEARER_TOKEN_BEDROCK`。请参见[配置 Amazon Bedrock](#配置-amazon-bedrock)。 |
-| Azure Foundry | `AZURE_FOUNDRY_API_KEY` 和 `AZURE_FOUNDRY_RESOURCE_NAME`。关于 Entra ID，请参见[配置 Azure Foundry](#配置-azure-foundry)。 |
+| Anthropic | `ANTHROPIC_API_KEY`，或 [workload identity](#use-workload-identity-federation) |
+| AWS Bedrock | `AWS_IAM_ROLE_ARN`、access keys、`AWS_BEARER_TOKEN_BEDROCK` 或 workload identity。请参见[配置 Amazon Bedrock](#配置-amazon-bedrock)。 |
+| Azure Foundry | `AZURE_FOUNDRY_API_KEY` 和 `AZURE_FOUNDRY_RESOURCE_NAME`。关于 Entra ID 或 workload identity，请参见[配置 Azure Foundry](#配置-azure-foundry)。 |
 | Baseten | `BASETEN_API_KEY` |
 | DeepSeek | `DEEPSEEK_API_KEY` |
 | Fireworks | `FIREWORKS_API_KEY` |
-| Gemini Enterprise Agent Platform | `GOOGLE_VERTEX_AI_WEB_CREDENTIALS`。请参见[配置 Gemini Enterprise Agent Platform](#配置-gemini-enterprise-agent-platform)。 |
+| Gemini Enterprise Agent Platform | `GOOGLE_VERTEX_AI_WEB_CREDENTIALS`，或 workload identity。请参见[配置 Gemini Enterprise Agent Platform](#配置-gemini-enterprise-agent-platform)。 |
 | Google Gemini | `GOOGLE_API_KEY` |
 | Groq | `GROQ_API_KEY` |
 | Mistral | `MISTRAL_API_KEY` |
-| OpenAI | `OPENAI_API_KEY` |
+| OpenAI | `OPENAI_API_KEY`，或 [workload identity](#use-workload-identity-federation) |
 | ScaleDown | `SCALEDOWN_API_KEY` |
 | TypeSafe | `TYPESAFE_API_KEY` |
 | xAI | `XAI_API_KEY` |
 
-如果某个工作区没有某个 provider 的 key，Simulator 会将该 provider 的模型标记为 **Needs key**，并在运行请求前请求添加 key。它会把该 key 作为工作区 secret 保存在当前工作区中。
+如果某个工作区既没有自己的、也没有组织的 provider key 或 workload identity，Simulator 会将该 provider 的模型标记为 **Needs key**，并在运行请求前请求添加 key。它会把该 key 作为工作区 secret 保存在当前工作区中。
+
+## 使用 workload identity federation {#use-workload-identity-federation}
+
+使用 workload identity federation 时，LangSmith 不存储任何 provider 凭证。每次调用时，gateway 会签发一个指明你的工作区或组织的短期 token，并在 provider 处用它换取短期 access token。你在 provider 处为 LangSmith 的 token 设置信任，然后把 provider 提供给你的 ID 保存为 secrets。这些 ID 不是凭证。
+
+gateway 为 OpenAI、Anthropic、Azure Foundry、Amazon Bedrock 和 Gemini Enterprise Agent Platform 支持 workload identity。只有 gateway 会读取 workload identity secrets，因此 [Playground](/langsmith/playground-model-providers) 和 evaluators 仍继续使用 provider key。
+
+### 设置信任 {#set-up-the-trust}
+
+1. 在 LangSmith 中，打开调用该 provider 的工作区的 [secrets 页面](/langsmith/workspace-secrets#open-the-secrets-page)并点击 **+ Secret**。若要覆盖组织中的每个工作区，请改用组织的 secrets 页面。
+1. 在 **Provider** 下选择该 provider，然后选择 **Workload identity** 方式。表单会显示 provider 需要用于信任 LangSmith 的值：
+    - **Issuer**：用于签发 token 的 LangSmith URL。
+    - **Audience**：provider 的默认 audience。Gemini Enterprise Agent Platform 使用你创建的 workload identity provider 的 audience。
+    - **Subject**：工作区使用 `ws:<workspace-id>:gateway`，组织使用 `org:<organization-id>:gateway`。
+1. 在 provider 处使用这些值创建信任，具体说明见下表中各个 provider。请将信任限制为该 subject，使其不接受其他任何 LangSmith 工作区或组织。
+1. 输入 provider 提供的 ID，然后点击 **Verify**。gateway 会使用这些 ID 运行 token exchange，并报告 provider 是否接受。检查通过只确认 exchange 成功，并不确认能访问模型。对于 Azure Foundry，它不检查资源名称。对于 Gemini Enterprise Agent Platform，它不检查 project 或 location。
+1. 点击 **Save**。
+
+每个 provider 都需要自己的信任并返回自己的 ID。下表列出了需要在各 provider 处创建的内容，以及用于保存这些 ID 的 secrets：
+
+| Provider | 要在 provider 处创建的信任 | Secrets |
+| --- | --- | --- |
+| OpenAI | 在 OpenAI dashboard 中，为 issuer 创建一个 identity provider，并创建一个信任它的 service account。 | `OPENAI_WIF_IDENTITY_PROVIDER_ID`、`OPENAI_WIF_SERVICE_ACCOUNT_ID` |
+| Anthropic | 在 Anthropic Console 中，创建一条信任该 issuer 的 federation rule。该 rule 决定 gateway 以哪个 service account 身份运行。 | `ANTHROPIC_WIF_ORGANIZATION_ID`（UUID）、`ANTHROPIC_WIF_FEDERATION_RULE_ID`（`fdrl_...`）。可选：`ANTHROPIC_WIF_SERVICE_ACCOUNT_ID`（`svac_...`）和 `ANTHROPIC_WIF_WORKSPACE_ID`（`wrkspc_...`），当该 rule 覆盖多个 Anthropic 工作区时必须提供。 |
+| Azure Foundry | 在 Microsoft Entra ID 中，在 app registration 或 user-assigned managed identity 上创建一个 **Other issuer** 场景的 federated credential。为它分配[使用 Entra ID service principal](#使用-entra-id-service-principal)中所述的角色。 | `AZURE_WIF_TENANT_ID`、`AZURE_WIF_CLIENT_ID`、`AZURE_WIF_RESOURCE_NAME`（默认使用 `AZURE_FOUNDRY_RESOURCE_NAME`） |
+| Amazon Bedrock | 在 AWS IAM 中，为 issuer 和 audience 创建一个 OpenID Connect provider，以及一个信任它的 role，并对 audience 和 subject（`<issuer-host>:sub`）设置条件。为该 role 授予[使用 IAM role](#使用-iam-role)中的权限。 | `AWS_WIF_ROLE_ARN`。可选：`AWS_WIF_REGION`。 |
+| Gemini Enterprise Agent Platform | 在 Google Cloud 中，为 issuer 创建一个 OIDC workload identity pool provider，使用默认 audience，并将 `google.subject` 映射到 `assertion.sub`。只向该 subject 授予某个可调用 Gemini Enterprise Agent Platform 的 service account 上的 Workload Identity User 角色。 | `VERTEX_WIF_PROVIDER`、`VERTEX_WIF_SERVICE_ACCOUNT`、`VERTEX_WIF_PROJECT`。可选：`VERTEX_WIF_LOCATION`。 |
+
+### 了解 gateway 使用哪种凭证 {#understand-which-credential-the-gateway-uses}
+
+当一个工作区对同一个 provider 同时配置了 workload identity 和 provider key 时，gateway 会使用 workload identity。如果 token exchange 失败（例如信任尚不存在或设置不完整），gateway 会在本次调用中改用该 key。如果 exchange 成功但 provider 随后拒绝了请求，gateway 会返回 provider 的错误，而不会使用该 key。因此，你可以在 provider 处创建信任之前先保存这些 ID。
+
+由于存在这种回退，请求成功并不能说明 workload identity 可用：可能是该 key 完成了请求。在移除该 key 之前：
+
+- 在 workload identity secret 上点击 **Verify**，确认 exchange 通过。
+- 如果工作区中的 Playground 或 evaluators 会调用该 provider，请保留该 key。它们不读取 workload identity。
+
+为组织保存的 workload identity 适用于每个自身没有该 provider 凭证的工作区。工作区自己的 workload identity 或 provider key 优先，即使它并不完整：如果工作区只保存了某个 provider 的部分 secrets（例如只有 `AZURE_WIF_TENANT_ID`），它不会使用组织为该 provider 设置的 workload identity。组织 workload identity 不适用于 [BYOC](/langsmith/byoc) data plane 上的工作区。
+
+在自托管 LangSmith 上，provider 会从 issuer URL 获取 LangSmith 的签名 key，因此 provider 必须能够访问该 URL。如果表单不显示 issuer，说明你的实例不签发 workload identity token，此时无法使用 workload identity。
+
+对于 Azure Foundry 和 Amazon Bedrock，只有当已存储的 key 指向同一个 Foundry 资源或 AWS Region 时，gateway 才会用该 key 替代 workload identity。
 
 ## 配置 Amazon Bedrock
 
-Amazon Bedrock 支持三种凭证方式，可在 provider 表单中设置：
+Amazon Bedrock 支持 [workload identity federation](#use-workload-identity-federation) 以及另外三种凭证方式，均可在 provider 表单中设置：
 
 | 方式 | Secrets | 说明 |
 | --- | --- | --- |
@@ -69,7 +112,7 @@ Amazon Bedrock 支持三种凭证方式，可在 provider 表单中设置：
 
 在自托管 LangSmith 上，当工作区没有 Bedrock secrets 时，gateway 也可以使用其自身 pod 的 AWS 凭证，例如 `agent-gateway` service account 的 IAM role。请在 Helm values 中的 `agentGateway.serviceAccount.annotations` 里设置该 role 的 annotation。
 
-如果一个工作区配置了多种方式的 secrets，gateway 会按以下顺序使用最先找到的一种：bearer token、IAM role、AWS credentials，然后在自托管环境中使用 pod 的凭证。
+如果一个工作区配置了多种方式的 secrets，gateway 会按以下顺序使用最先找到的一种：workload identity、bearer token、IAM role、AWS credentials，然后在自托管环境中使用 pod 的凭证。当 workload identity exchange 失败时，只有当下一个已存储的方式调用同一个 AWS Region 时，gateway 才会使用它。它不会回退到 pod 的凭证：在依赖 pod 凭证的自托管实例上，exchange 失败会导致调用失败。要恢复使用 pod 的凭证，请删除 `AWS_WIF_ROLE_ARN` secret。
 
 每种方式还会读取可选的 `AWS_BEDROCK_REGION`，其默认值为 `us-east-1`。请把它设置为纯 Region 名称，而不是 URL。当它未设置且 model ID 是[跨区域推理配置文件](https://docs.aws.amazon.com/bedrock/latest/userguide/cross-region-inference.html)（例如以 `eu.` 开头）时，gateway 会使用该配置文件所属地理区域中的一个 Region。
 
@@ -120,9 +163,9 @@ IAM role 方式在[自托管 LangSmith](/langsmith/self-hosted) 或 BYOC GCP 和
 
 ## 配置 Azure Foundry
 
-Azure Foundry 支持 API key 或 Microsoft Entra ID service principal 两种认证方式。使用 service principal 认证后，你可以使用[禁用了本地认证](https://learn.microsoft.com/en-us/azure/ai-services/disable-local-auth)的资源。
+Azure Foundry 支持 API key、Microsoft Entra ID service principal 或 [workload identity federation](#use-workload-identity-federation) 三种认证方式。使用 service principal 认证和 workload identity 后，你可以使用[禁用了本地认证](https://learn.microsoft.com/en-us/azure/ai-services/disable-local-auth)的资源。
 
-两种方式都需要 `AZURE_FOUNDRY_RESOURCE_NAME`。请把它设置为 Azure 资源名称，而不是 URL 或 deployment 名称。gateway 会向 Azure 公有云中的 `<resource-name>.openai.azure.com` 发送请求。
+API key 和 service principal 方式需要 `AZURE_FOUNDRY_RESOURCE_NAME`。workload identity 读取 `AZURE_WIF_RESOURCE_NAME`，未设置时使用 `AZURE_FOUNDRY_RESOURCE_NAME`。请将其中任一个设置为 Azure 资源名称，而不是 URL 或 deployment 名称。gateway 会向 Azure 公有云中的 `<resource-name>.openai.azure.com` 发送请求。
 
 使用 API key 认证时，请按照[添加 provider key](#添加-provider-key)中的说明，通过 Azure Foundry provider 表单添加 `AZURE_FOUNDRY_API_KEY` 和 `AZURE_FOUNDRY_RESOURCE_NAME`。
 
@@ -143,13 +186,13 @@ Azure Foundry 支持 API key 或 Microsoft Entra ID service principal 两种认�
    | `AZURE_CLIENT_ID` | 应用程序（客户端）ID。 |
    | `AZURE_CLIENT_SECRET` | Client secret 的值。 |
 
-   在 provider 选择器中选择 **Custom**，逐个输入每个 secret 的名称和值。Azure Foundry provider 表单只提供 API key 认证。
+   在 provider 选择器中选择 **Custom**，逐个输入每个 secret 的名称和值。Azure Foundry provider 表单提供 API key 和 workload identity 方式，不提供 client secret。
 
 1. 如果 workspace 中已设置 `AZURE_FOUNDRY_API_KEY`，请将其移除。API key 会优先于 service principal 凭据生效，即使资源已禁用 API key 认证也是如此。
 
 三个 Entra ID secret 都是必需的。gateway 会自动获取并刷新 Azure access token。用户仍然使用自己的 LangSmith API key 向 gateway 认证，而不是 Azure 凭据。
 
-这种方式使用 client secret，不使用 managed identity 或 workload identity federation。Client secret 会过期，因此在 Entra ID 中轮换 secret 后，请更新 `AZURE_CLIENT_SECRET`。
+这种方式使用 client secret。Client secret 会过期，因此在 Entra ID 中轮换 secret 后，请更新 `AZURE_CLIENT_SECRET`。若要避免存储 secret，请改用 [workload identity federation](#use-workload-identity-federation)。
 
 ### 验证配置
 
@@ -171,7 +214,7 @@ curl https://gateway.smith.langchain.com/azure/v1/chat/completions \
 
 ## 配置 Gemini Enterprise Agent Platform
 
-Gemini Enterprise Agent Platform 在 provider 表单中显示为 **Google Vertex AI**，它使用 JSON 格式的 Google Cloud service account key 进行认证。gateway 会用该 key 换取短期 access token。它不支持 workload identity federation、Application Default Credentials 或其他外部 account 凭证。`type` 不是 `service_account` 的凭证文件会返回 `400`。
+Gemini Enterprise Agent Platform 在 provider 表单中显示为 **Google Vertex AI**，它使用 JSON 格式的 Google Cloud service account key 或 [workload identity federation](#use-workload-identity-federation) 进行认证。使用 key 时，gateway 会用该 key 换取短期 access token。gateway 不接受 Application Default Credentials 或其他外部 account 凭证文件。`type` 不是 `service_account` 的凭证文件会返回 `400`。
 
 添加 service account key 的步骤：
 
@@ -186,17 +229,20 @@ gateway 会读取两个可选的自定义 secrets：
 - **`VERTEX_PROJECT`**：要调用的 Google Cloud project。默认使用 key 中的 `project_id`。
 - **`VERTEX_LOCATION`**：`global` 或某个 Google Cloud 区域，例如 `us-central1`。默认值为 `global`。
 
-在自托管 LangSmith 上，[GKE workload identity](/langsmith/self-host-gke-vertex-ai-workload-identity) 不覆盖 gateway。gateway 仍然需要 service account key。
+使用 workload identity 时，gateway 会调用 `VERTEX_WIF_PROJECT` 中的 project（使用 project ID 而不是 project number），以及 `VERTEX_WIF_LOCATION` 中的 location（默认值为 `global`）。
+
+在自托管 LangSmith 上，[GKE workload identity](/langsmith/self-host-gke-vertex-ai-workload-identity) 不覆盖 gateway。
 
 ## 修复 provider 凭证错误
 
 gateway 会把 provider 错误透传给调用方，因此大多数凭证问题会以 provider 自己的状态码和错误体出现。[`X-LangSmith-Gateway-Metadata`](/langsmith/llm-gateway-api-formats#read-response-metadata) 响应 header 可以区分两者：对于 provider 错误，它会包含 `"outcome":"upstream_error"` 和 `"upstream_error_source":"provider_response"`，并在 `upstream_status_code` 中给出 provider 的状态码。
 
-要查看调用方工作区可以访问哪些 provider，请调用 [`GET /v1/models`](/langsmith/llm-gateway-api-formats#list-models)。它只会列出在该工作区中配置了 key 的 provider 的 `<provider>/<model>` ID。
+要查看调用方工作区可以访问哪些 provider，请调用 [`GET /v1/models`](/langsmith/llm-gateway-api-formats#list-models)。它只会列出该工作区可通过 provider key 或 workload identity 访问的 provider 的 `<provider>/<model>` ID。
 
 | 状态和响应 | 原因 | 修复 |
 | --- | --- | --- |
 | `424` 且返回 `Required workspace secret "<SECRET_NAME>" is missing.` | 调用方 API key 所属的工作区没有 model ID 中 provider 的 key。 | 向该工作区[添加 provider key](#添加-provider-key)，或使用来自已配置该 key 的工作区的 API key。 |
+| `424` 且返回 `incomplete <provider> workload identity configuration` | 工作区或组织拥有该 provider 的部分 workload identity secrets，但缺少部分必需的 secrets。 | 按错误信息中列出的名称添加缺失的 secrets（见[设置信任](#set-up-the-trust)），或添加 provider key。 |
 | 来自 provider 的 API key 错误，例如 OpenAI 的 `Incorrect API key provided: sk-...`，或 xAI 返回的带有 `Incorrect API key provided.` 的 `400` | LangSmith 中存储的 provider key 无效或已被撤销。 | 替换已存储的 provider key。 |
 | Anthropic 的 `invalid x-api-key`，且 client 的 base URL 设置为 gateway | 存储的 Anthropic key 无效或已被撤销。 | 替换已存储的 `ANTHROPIC_API_KEY`。 |
 
