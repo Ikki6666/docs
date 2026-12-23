@@ -8,7 +8,7 @@ import SandboxSdkVersionNote from '/snippets/python/langsmith/sandbox-sdk-versio
 
 Sandbox mounts 会在 sandbox 创建时，把外部数据源挂载到 sandbox 文件系统中。当 sandbox 内的代码需要直接访问对象存储 bucket、公开 Git 仓库或 [Context Hub](/langsmith/use-the-context-hub) 仓库中的文件，而你又不想把这些数据拷贝进 sandbox 镜像时，就可以使用 mounts。
 
-Mounts 在 Python 中通过 `mount_config` 配置，在 TypeScript 中通过 `mountConfig` 配置。SDK 会把 mount 规格发送给 LangSmith，并为 provider 凭据自动组合所需的 [auth proxy](/langsmith/sandbox-auth-proxy) 规则。
+Mounts 在 Python 中通过 `mount_config` 配置，在 TypeScript 中通过 `mountConfig` 配置。SDK 会把 mount 规格以及任何 provider 凭据引用发送给 LangSmith，由 LangSmith 将这些凭据转换为 [auth proxy](/langsmith/sandbox-auth-proxy) 规则。
 
 <Note>
 Sandbox mounts 要求 Python 使用 `langsmith>=0.8.16`，或 TypeScript 使用 `langsmith>=0.7.10`。Context Hub 挂载要求 Python 使用 `langsmith>=0.11.0`，或 TypeScript 使用 `langsmith>=0.8.11`。
@@ -39,9 +39,19 @@ Mount ID 可以包含 ASCII 字母、数字、下划线和连字符。在同一�
 
 S3 mounts 需要 AWS 认证。当你的 deployment 和 SDK 支持角色认证时，可以使用静态 access keys 或 IAM 角色。LangSmith UI 也支持角色设置。两种方法都能让真实 AWS 凭据保持在 sandbox 之外。
 
+### 使用区域 S3 endpoint {#use-a-regional-s3-endpoint}
+
+S3 mounts 默认向 `https://s3.amazonaws.com` 发送请求，auth proxy 会针对 `us-east-1` 为该主机签名请求。设置 `region` 不会改变 endpoint。对于位于其他区域的 bucket，请将 `endpoint_url`（Python）或 `endpointUrl`（TypeScript）设置为该 bucket 的区域 endpoint，例如 `https://s3.us-east-2.amazonaws.com`。在 LangSmith UI 中，请在 mount 上设置 **Region** 和 **Endpoint URL**。
+
+- **区域匹配**：创建 sandbox 时，如果区域 endpoint 的区域与 `region` 不同，LangSmith 会拒绝该 endpoint。
+- **读取失败**：全局 endpoint 可以通过任何商业区域的校验。如果位于 `us-east-1` 之外的 bucket 使用它，或者 `region` 不是该 bucket 的实际区域，S3 会拒绝每次请求。该 mount 仍会出现在文件系统中，但读取会失败并返回 `Input/output error`。请使用更正后的区域和 endpoint 创建一个新的 sandbox。
+- **Proxy 主机覆盖范围**：如果 AWS proxy 规则设置了 `match_hosts`，该列表必须覆盖 mount 发送请求的目标主机：`<bucket>.<endpoint-host>`，或者在启用 `path_style` / `pathStyle` 时为 `<endpoint-host>`。默认 endpoint 主机是 `s3.amazonaws.com`。如果该规则未覆盖此主机，LangSmith 会拒绝创建 sandbox。详情请参阅[认证 AWS 请求](/langsmith/sandbox-auth-proxy#authenticate-aws-requests)。
+
+在 [创建 sandbox API](/langsmith/smith-api/sandboxes/create-a-sandbox) 中，设置 `mount_config.mounts[].s3.region` 和 `mount_config.mounts[].s3.endpoint_url`。
+
 ### 使用静态 access keys 进行认证
 
-SDK 会根据 `aws_auth` / `awsAuth` 创建一条 AWS auth proxy 规则，这样 sandbox 就能访问 bucket，而不会直接看到真实 access keys。
+SDK 会在 mount 配置中发送 AWS secret 引用。LangSmith 使用这些引用来认证该挂载，而不会将 access keys 暴露给 sandbox。以下示例挂载位于 `us-east-2` 的 bucket，因此设置了[区域 endpoint](#use-a-regional-s3-endpoint)。
 
 <CodeGroup>
 
@@ -69,7 +79,8 @@ mount_cfg = mount_config(
             mount_path="/mnt/mounts/customer-data",
             bucket="example-bucket",
             prefix="datasets/customer-data",
-            region="us-east-1",
+            region="us-east-2",
+            endpoint_url="https://s3.us-east-2.amazonaws.com",
             path_style=False,
             read_only=True,
         )
@@ -105,7 +116,8 @@ const mountCfg = mountConfig({
       mountPath: "/mnt/mounts/customer-data",
       bucket: "example-bucket",
       prefix: "datasets/customer-data",
-      region: "us-east-1",
+      region: "us-east-2",
+      endpointUrl: "https://s3.us-east-2.amazonaws.com",
       pathStyle: false,
       readOnly: true,
     }),
@@ -141,7 +153,7 @@ LangSmith principal 也需要有承担客户角色的权限。对于自托管部
 
 要配置角色并创建 sandbox：
 
-1. 打开 **Sandboxes > Create sandbox**，在 **Mounts** 部分添加一个 **S3 bucket**，并配置其 bucket、区域、prefix、挂载路径和只读设置。
+1. 打开 **Sandboxes > Create sandbox**，在 **Mounts** 部分添加一个 **S3 bucket**。将 **Region** 设置为该 bucket 所在的区域。对于 `us-east-1` 之外的 bucket，将 **Endpoint URL** 设置为其区域 S3 endpoint。配置 bucket、prefix、挂载路径和只读设置。
 2. 前往 **Network** 部分，启用 AWS 认证，并选择 **AWS IAM role**。要在不使用挂载的情况下使用该角色，请跳过步骤 1 中的挂载配置。
 3. 在你的 IAM 角色的 trust policy 中使用 **AWS role ARN** 下方显示的两个值：
    - **Principal**：该 LangSmith deployment 用于承担客户角色的确切 AWS role ARN。请使用显示的 principal，而不是从其他环境或 ECR registry 复制的 ARN。
@@ -815,7 +827,7 @@ gcsMount({
 ## 限制
 
 - Mounts 在 sandbox 创建时挂载。要更改 mounts，请创建一个新的 sandbox。
-- 中国（`cn-*`）和 AWS GovCloud（`us-gov-*`）区域中的 S3 挂载必须将 `endpoint_url` / `endpointUrl` 设置为该区域的 S3 endpoint。默认 endpoint `https://s3.amazonaws.com` 只服务商业区域。
+- 对于中国（`cn-*`）和 AWS GovCloud（`us-gov-*`）区域，LangSmith 会拒绝全局 S3 endpoint。必须使用区域 endpoint 才能通过 endpoint 校验。使用 IAM 角色的 S3 挂载要求商业 AWS 区域和 HTTPS endpoint。
 - 挂载范围角色认证必须符合 AWS 的 2,048 字符 session policy 限制。多个挂载、较长的 bucket 名称或 prefix，或者一个 KMS key 都可能超出该限制，此时 LangSmith 会拒绝该 sandbox。
 - 在每个 sandbox 单独的一个认证界面中配置各云 provider 的凭据。如果挂载认证提供了 AWS 或 GCP 凭据，就不要再为同一 provider 添加 auth proxy 规则。
 - Git ref 可以省略，或设置为 branch 或 tag。不支持 commit ref。
