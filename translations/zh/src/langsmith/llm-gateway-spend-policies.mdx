@@ -7,7 +7,7 @@ import LLMGatewayBetaNote from '/snippets/langsmith/llm-gateway-beta-note.mdx';
 
 <LLMGatewayBetaNote />
 
-支出策略为组织、用户组、工作区、用户或 API key 限制成本。上限可按循环窗口或[自定义周期](#custom-periods)生效。[LLM Gateway](/langsmith/llm-gateway) 可以返回一个指明拦截支出的策略的 `402` 响应：
+支出策略为组织、用户组、工作区、agent、用户或 API key 限制成本。上限可按循环窗口或[自定义周期](#custom-periods)生效。[LLM Gateway](/langsmith/llm-gateway) 可以返回一个指明拦截支出的策略的 `402` 响应：
 
 ```json
 {"type":"error","error":{"message":"request blocked by gateway policies: <POLICY_NAME>"}}
@@ -23,19 +23,20 @@ gateway 会在请求完成后记录该请求的成本。跨越上限的那个请
 
 ## 策略维度
 
-支出策略会按照从最宽到最窄的顺序评估。所有匹配的策略都会被检查，只要有任意一条策略返回 block，请求就会被拒绝。你可以把策略设为 default（为所有用户组、工作区、用户或 API keys 施加统一支出上限），也可以设为 granular policy（针对单个实体或一组实体设置更细粒度的限制）。
+gateway 会评估所有匹配的支出上限，只要有任意一条策略返回 block，请求就会被拒绝。你可以把策略设为 default（为所有用户组、工作区、用户或 API keys 施加统一支出上限），也可以设为 granular policy（针对单个实体或一组实体设置更细粒度的限制）。
 
 | 范围 | 它限制什么 | 示例 |
 | --- | --- | --- |
 | **Organization** | 该组织内所有工作区的总支出 | “整个组织每月在 LLM 调用上的支出不能超过 10,000 美元” |
 | **User group** | 用户组成员的合计支出，由成员共享，而不是为每个成员单独设置预算 | 成员共享该用户组的支出上限 |
 | **Workspace** | 单个工作区或一组工作区内的总支出 | “与 R&D 相关的工作区每月总支出不能超过 2,000 美元” |
+| **Agent** | 选定的 agents、environments 或两者的合计支出 | 一个 agent 的 production 与 staging 流量共享同一预算 |
 | **User** | 单个用户或一组用户的支出（从 API key 的身份解析而来） | “每个开发者每天最多只能花费 50 美元” |
 | **API key** | 单个 API key 或一组 API keys 的支出（映射到某个服务或 agent） | “客服 agent 使用的这些 keys 每月累计支出不能超过 500 美元” |
 
 ### 冲突解决
 
-gateway 会优先评估最宽的范围。更窄的范围只能收紧在更宽范围设定的限制，不能放松限制。例如，如果组织级策略限定每月上限为 10,000 美元，而工作区级策略限定为 15,000 美元，那么仍然会应用 10,000 美元的组织级上限。如果调用者属于多个用户组，每个匹配的用户组上限都会与组织级上限及其他适用上限一并生效。
+支出上限不会覆盖其他范围的上限。例如，当 agent 上限和 API key 上限同时匹配时，请求必须同时满足两者。如果组织级策略限定每月上限为 10,000 美元，而工作区级策略限定为 15,000 美元，那么仍然会应用 10,000 美元的组织级上限。如果调用者属于多个用户组，每个匹配的用户组上限都会与组织级上限及其他适用上限一并生效。
 
 ### 默认策略与细粒度策略 {#defaults-vs-granular-policies}
 
@@ -43,6 +44,20 @@ gateway 会优先评估最宽的范围。更窄的范围只能收紧在更宽范
 
 1. **沿某个维度求和后的总上限：** 某个范围的总 cap。例如：“这个工作区的总支出每月不能超过 5,000 美元。”
 2. **对该维度中每个成员设置默认上限：** 一个默认基础限制，会施加到范围内的每个用户组、工作区、API key 或用户，除非被更具体的策略覆盖。用户组默认策略会为每个用户组提供各自共享的预算。例如：“该工作区中的每个 API key 默认每月上限为 200 美元。”gateway 会在某个成员首次发送请求时为其创建子策略，由该子策略按默认值跟踪该成员的支出。若要为某个成员设置不同的限制，请为该成员创建一条策略。它会替换该成员的默认值，可以设置更高或更低的限制，但不会解除更宽范围设定的上限。
+
+## 以 agent 和 environment 为目标
+
+Agent 范围会匹配以[已注册的 agent deployment](/langsmith/deploy-to-agent-environment) 身份认证的 gateway 请求。注册 agent 或[将 trace 归属到该 agent](/langsmith/log-traces-to-agent) 并不会让 gateway 请求获得该 agent 的身份。
+
+在策略表单中，将 **Scope** 设为 **Agent**，然后选择 **Agents**、[**Environments**](/langsmith/agent-environments) 或两者：
+
+- **仅 Agents**：匹配所选 agents 在所有 environment 中的请求。
+- **仅 Environments**：匹配组织中所选 environment 里的每个 agent。
+- **Agents 和 environments**：仅当请求的 agent 和 environment 均被选中时才匹配。
+
+该策略中所有选定的目标共享同一个支出上限。如果每个 agent 或 environment 需要各自的上限，请分别创建策略。
+
+若要验证范围，请在匹配 environment 中的 agent 上发送一次 gateway 模型调用。当策略以特定 environment 为目标时，将其与非匹配 environment 的调用进行对比。在每个 [gateway trace](/langsmith/llm-gateway-traces) 上检查已应用的策略。普通的 Simulator 请求不携带该 deployment 的身份。
 
 ## 特定 provider 的限制 {#provider-specific-limits}
 
@@ -91,7 +106,7 @@ gateway 会优先评估最宽的范围。更窄的范围只能收紧在更宽范
 1. 前往 **LLM Gateway** > **Policies**。
 1. 点击 **+ Policy**。
 1. 在 **Policy type** 下选择 **Spend limit**。
-1. 定义 **Scope** 以及策略适用的主体。
+1. 定义 **Scope** 以及策略适用的主体。要匹配 agent 流量，请参见[以 agent 和 environment 为目标](#target-agents-and-environments)。
 1. （可选）若要设置默认限额，请勾选 **Separate limits by custom header** 并输入 header 名称，例如 `Customer-Id`，让每个 subject 与 header 值的组合拥有独立的限额。请求会以 `X-Gateway-Customer-Id` 发送该 header。更多信息请参见[按 header 拆分默认限额](/langsmith/llm-gateway-header-policies#separate-a-default-limit-by-header)。
 1. 以美元设置 **Spend limit**，并选择 **Period**。对于固定日期范围，请选择 **Custom period…**，选择开始和结束日期，然后点击 **Apply**。
 1. 设置 **Model provider**。保留 **All**（默认值）以计入发往每个 provider 的请求，或选择某个 provider 以仅计入发往该 provider 的 BYOK 请求。更多信息请参见[特定 provider 的限制](#provider-specific-limits)。
