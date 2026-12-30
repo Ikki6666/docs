@@ -1,0 +1,64 @@
+---
+title: 为 agent 配置出站工作负载身份
+sidebarTitle: 出站工作负载身份
+description: 让已部署的 Agent Server 使用其 agent 身份调用 AWS、Google Cloud 或 Azure，而无需存储云密钥。
+---
+
+出站工作负载身份允许已部署的 Agent Server 使用短时效的 LangSmith token 登录你的云。你的云会将该 token 交换为自身的凭据。Agent Server 会刷新 LangSmith token，你的代码则使用云提供商的 SDK 发起请求。
+
+该身份归属于 [agent 环境](/langsmith/agent-environments)，而不是归属于单个部署或发起 run 的用户。绑定到同一环境的部署共享该环境的身份。预览部署共享开发环境的身份。
+
+本指南涵盖 AWS、Google Cloud 和 Azure。它不适用于 Fleet agents、[工作区级出站身份](/langsmith/outbound-identities)或 [Kubernetes 服务账号身份](/langsmith/self-hosted-deployment-identities)。
+
+## 准备工作 {#before-you-begin}
+
+- [将 Agent Server 部署绑定到 agent 环境](/langsmith/deploy-to-agent-environment)。工作负载身份需要 `langgraph-api` 0.19.0dev6 或更高版本。
+- 使用能够签发工作负载身份 token 的 LangSmith 实例。当实例配置了工作负载身份签发者，且部署具有 agent 环境身份时，**Agent Server Settings** 中会显示 **Workload Identity** 区域。
+- 拥有创建云信任的权限，并有权授予 agent 访问所需资源的权限。在 LangSmith Cloud 中，签发者在各工作区之间共享。请始终使用 **Workload Identity** 下显示的精确 **Agent Subject**，不要使用通配符。
+
+对于自托管 LangSmith：
+
+- [启用 Sandboxes](/langsmith/enable-self-hosted-sandboxes)以在 **Agent Server Settings** 中显示 **Workload Identity**。
+- [配置签名密钥](/langsmith/outbound-identities#self-hosted-deployments)，以便 LangSmith 可以签发工作负载身份 token。
+- 让你的云提供商能够访问签发者的 OpenID Connect discovery 和 JWKS endpoints，以便其验证 token。如果你使用 Google Cloud 且无法公开这些 endpoints，请改为将公钥集上传到工作负载身份提供方。
+
+## 配置云信任 {#configure-cloud-trust}
+
+在 **Agent Servers** 视图中，选择你的 Agent Server。在右上角选择齿轮图标（**Agent Server Settings**，在某些实例上标记为 **Deployment Settings**）。打开 **Workload Identity**，选择你的云提供商，并使用其中显示的 issuer、audience 和 **Agent Subject**。
+
+<Tabs>
+  <Tab title="AWS">
+    要让 agent 代入一个 IAM 角色：
+
+    1. 在 AWS IAM 中[添加 OpenID Connect 身份提供方](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_create_oidc.html)。使用 LangSmith 中的 **Provider URL** 和 **Audience (Client ID)**。如果该 URL 已存在提供方，请向其添加该 audience，而不要移除现有 audience。
+    1. 在 LangSmith 中输入 **Role ARN** 以生成 **Trust Policy**。将生成的信任语句添加到该角色。它仅允许针对已配置的 audience 和精确的 agent subject 执行 `sts:AssumeRoleWithWebIdentity`。
+    1. 仅向该角色授予 agent 所需的权限。在 **New Revision** 中添加 `LANGSMITH_AWS_ROLE_ARN` 并将其设为此角色 ARN，然后部署该 revision。
+
+    使用 AWS SDK 的默认凭据链。从部署中移除静态 AWS 凭据，以免 SDK 选择它们而不是 web identity。
+  </Tab>
+  <Tab title="Google Cloud">
+    要让 agent 使用 [Google Cloud Workload Identity Federation](https://cloud.google.com/iam/docs/workload-identity-federation-with-other-providers)：
+
+    1. 在 Google Cloud 中，在工作负载身份池中创建 OpenID Connect 提供方。使用 LangSmith 中的 **Issuer**、**Attribute Mapping**、**Attribute Condition** 和 **Allowed Audience**。该映射使用 token 的 `sub` 作为 `google.subject`，条件则将该 token 限制在你的工作区内。
+    1. 在 LangSmith 中输入 **Provider Resource Name**。使用以 `//iam.googleapis.com/projects/` 开头的完整名称，其中项目使用**编号**而非项目 ID。
+    1. 向 LangSmith 中显示的精确 **Principal** 授予其所需资源的访问权限。如果 agent 必须改为模拟服务账号，请向该 principal 授予该服务账号上的 `roles/iam.workloadIdentityUser`，然后向该服务账号授予所需的资源角色。
+    1. 在 **New Revision** 中将 `LANGSMITH_GCP_WORKLOAD_IDENTITY_PROVIDER` 设置为提供方资源名称。如需模拟，还需将 `LANGSMITH_GCP_SERVICE_ACCOUNT` 设置为服务账号邮箱。部署该 revision。
+
+    在 Google Cloud 客户端中使用 Application Default Credentials。Agent Server 会将 `GOOGLE_APPLICATION_CREDENTIALS` 设置为其为联合创建的凭据配置。
+  </Tab>
+  <Tab title="Azure">
+    要让 agent 以 Microsoft Entra 身份登录：
+
+    1. 在 LangSmith 中选择 **App Registration** 或 **User-Assigned Managed Identity**，然后输入该身份的 client ID 和目录 tenant ID。
+    1. 向该身份添加[联合身份凭据](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-create-trust)。使用 LangSmith 中的 **Issuer**、**Subject Identifier** 和 **Audience**，而不是默认 audience。
+    1. 仅向该身份授予目标资源上所需的角色。在 **New Revision** 中设置 `LANGSMITH_AZURE_CLIENT_ID` 和 `LANGSMITH_AZURE_TENANT_ID`，然后部署该 revision。
+
+    在 Azure SDK 中使用 `WorkloadIdentityCredential` 或 `DefaultAzureCredential`。在启用工作负载身份之前，从部署中移除 `AZURE_CLIENT_SECRET`、`AZURE_CLIENT_CERTIFICATE_PATH` 和 `AZURE_USERNAME`。配置 Azure 工作负载身份时，Agent Server 会拒绝这些设置。
+  </Tab>
+</Tabs>
+
+## 验证已部署的身份 {#verify-the-deployed-identity}
+
+从已部署的 agent 执行只读云请求，而不是从本地机器执行。对于 AWS，调用 STS 的 `GetCallerIdentity`，并确认返回的 ARN 指向预期的代入角色。对于 Google Cloud 或 Azure，读取已配置的 principal 可访问的测试资源的元数据。如果仅凭请求无法识别调用方，请在云审计日志中确认。
+
+如果云拒绝了该请求，请将云信任配置中的 issuer、audience 和精确的 agent subject 与 LangSmith 中的值进行比较。如果登录成功但资源请求失败，请检查授予该云身份的权限。验证期间不要记录或返回 token。
