@@ -427,7 +427,9 @@ const agent = createDeepAgent({
 | `write` | `(filePath: string, content: string) => Promise<WriteResult>` | 创建或覆盖文件。 |
 | `edit` | `(filePath: string, oldString: string, newString: string, replaceAll?: boolean) => Promise<EditResult>` | 在现有文件中查找并替换。 |
 | `glob` | `(pattern: string, path?: string) => Promise<GlobResult>` | 返回与 glob pattern 匹配的路径。 |
-| `grep` | `(pattern: string, path?, glob?) => Promise<GrepResult>` | 在文件内容中搜索字面字符串。 |
+| `grep` | `(pattern: string, path?, glob?, maxCount?, options?) => Promise<GrepResult>` | 在文件内容中搜索字面字符串。在 `options` 中传入 `{ ignoreCase: true }` 可进行不区分大小写的匹配。当你的 `grep` 支持该选项时，将 `supportsGrepIgnoreCase` 设为 `true`。 |
+
+<Note>工具选项 `ignore_case` 和 `grep` 上的 `options.ignoreCase` 需要 `deepagents>=1.17.3`。仅当 backend 将 `supportsGrepIgnoreCase` 设为 `true` 时，工具才会提供 `ignore_case`。`CompositeBackend` 始终提供该选项，但路由到未设置该标志的 backend 的搜索仍区分大小写。</Note>
 
 如果还想支持 `execute` 工具（运行 shell 命令），请改为实现 [`SandboxBackendProtocol`](https://reference.langchain.com/javascript/deepagents/backends/SandboxBackendProtocol)，它是在 `BackendProtocolV2` 基础上增加了 `execute` 方法。
 
@@ -453,6 +455,8 @@ import {
 } from "deepagents";
 
 class S3Backend implements BackendProtocolV2 {
+  readonly supportsGrepIgnoreCase = true;
+
   constructor(private bucket: string, private prefix: string = "") {
     this.prefix = prefix.replace(/\/$/, "");
   }
@@ -473,7 +477,13 @@ class S3Backend implements BackendProtocolV2 {
     ...
   }
 
-  async grep(pattern: string, path?: string | null, glob?: string | null): Promise<GrepResult> {
+  async grep(
+    pattern: string,
+    path?: string | null,
+    glob?: string | null,
+    maxCount?: number | null,
+    options?: { ignoreCase?: boolean },
+  ): Promise<GrepResult> {
     ...
   }
 
@@ -565,10 +575,22 @@ class PolicyWrapper implements BackendProtocolV2 {
     return this.denyPrefixes.some(p => path.startsWith(p));
   }
 
+  get supportsGrepIgnoreCase(): boolean {
+    return this.inner.supportsGrepIgnoreCase === true;
+  }
+
   ls(path: string): Promise<LsResult> { return this.inner.ls(path); }
   read(filePath: string, offset?: number, limit?: number): Promise<ReadResult> { return this.inner.read(filePath, offset, limit); }
   readRaw(filePath: string): Promise<ReadRawResult> { return this.inner.readRaw(filePath); }
-  grep(pattern: string, path?: string | null, glob?: string | null): Promise<GrepResult> { return this.inner.grep(pattern, path, glob); }
+  grep(
+    pattern: string,
+    path?: string | null,
+    glob?: string | null,
+    maxCount?: number | null,
+    options?: { ignoreCase?: boolean },
+  ): Promise<GrepResult> {
+    return this.inner.grep(pattern, path, glob, maxCount, options);
+  }
   glob(pattern: string, path?: string): Promise<GlobResult> { return this.inner.glob(pattern, path); }
 
   async write(filePath: string, content: string): Promise<WriteResult> {
@@ -712,8 +734,11 @@ backend 必须实现 `BackendProtocolV2`。所有查询方法都返回带有 `{ 
 - **`readRaw(filePath: string) → ReadRawResult`**
     - 以原始 `FileData` 形式读取文件内容。返回包括时间戳在内的完整文件数据。
 
-- **`grep(pattern: string, path?: string | null, glob?: string | null) → GrepResult`**
-    - 搜索文件内容中的字面文本模式。二进制文件（由 MIME type 决定）会被跳过。失败时返回 `{ error: "..." }`。
+- **`grep(pattern: string, path?: string | null, glob?: string | null, maxCount?: number | null, options?: { ignoreCase?: boolean }) → GrepResult`**
+    - 搜索文件内容中的字面文本模式。二进制文件（由 MIME type 决定）会被跳过。当设置了 `maxCount` 且结果超出该值时，将匹配结果截断到上限，并设置 `truncated: true`。当 `options.ignoreCase` 为 `true` 且 `supportsGrepIgnoreCase` 为 `true` 时，匹配不区分大小写。失败时返回 `{ error: "..." }`。
+
+- **`supportsGrepIgnoreCase?: boolean`**
+    - 当 `grep` 支持 `options.ignoreCase` 时设为 `true`。仅当该标志为 `true` 时，`grep` 工具才会提供 `ignore_case`。需要 `deepagents>=1.17.3`。
 
 - **`glob(pattern: string, path?: string) → GlobResult`**
     - 以 `FileInfo` 条目形式返回与 glob pattern 匹配的文件。
@@ -737,7 +762,7 @@ backend 必须实现 `BackendProtocolV2`。所有查询方法都返回带有 `{ 
 | `ReadRawResult` | `data?: FileData` | `error` |
 | `LsResult` | `files?: FileInfo[]` | `error` |
 | `GlobResult` | `files?: FileInfo[]` | `error` |
-| `GrepResult` | `matches?: GrepMatch[]` | `error` |
+| `GrepResult` | `matches?: GrepMatch[]`, `truncated?: boolean` | `error` |
 | `WriteResult` | `path?: string` | `error` |
 | `EditResult` | `path?: string`, `occurrences?: number` | `error` |
 
@@ -766,7 +791,7 @@ backend 必须实现 `BackendProtocolV2`。所有查询方法都返回带有 `{ 
 | `lsInfo(path)` | `ls(path)` | `FileInfo[]` → `LsResult` |
 | `read(filePath, offset, limit)` | `read(filePath, offset, limit)` | `string` → `ReadResult` |
 | `readRaw(filePath)` | `readRaw(filePath)` | `FileData` → `ReadRawResult` |
-| `grepRaw(pattern, path, glob)` | `grep(pattern, path, glob)` | `GrepMatch[] \| string` → `GrepResult` |
+| `grepRaw(pattern, path, glob)` | `grep(pattern, path, glob, maxCount?, options?)` | `GrepMatch[] \| string` → `GrepResult` |
 | `globInfo(pattern, path)` | `glob(pattern, path)` | `FileInfo[]` → `GlobResult` |
 | `write(...)` | `write(...)` | 不变（`WriteResult`） |
 | `edit(...)` | `edit(...)` | 不变（`EditResult`） |

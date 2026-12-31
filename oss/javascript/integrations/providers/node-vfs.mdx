@@ -1,10 +1,10 @@
 ---
 title: "Node VFS"
 sidebarTitle: "Node VFS"
-description: "将 Node.js VFS sandbox backend 与 deepagents 搭配使用，用于本地开发和测试"
+description: "将 Node.js VFS backend 与 deepagents 搭配使用，用于本地开发和测试"
 ---
 
-VFS sandbox 完全在本地运行，使用内存虚拟文件系统。不需要云服务、Docker 或外部依赖，非常适合开发和测试。
+VFS backend 完全在本地运行，使用内存虚拟文件系统。它为 agent 提供文件操作，而不是 shell 命令执行。不需要云服务、Docker 或外部依赖，非常适合开发和测试。
 
 它使用 [node-vfs-polyfill](https://github.com/vercel-labs/node-vfs-polyfill)，该项目实现了即将到来的 Node.js VFS 特性，[nodejs/node#61478](https://github.com/nodejs/node/pull/61478)。
 
@@ -31,9 +31,9 @@ VFS sandbox 完全在本地运行，使用内存虚拟文件系统。不需要�
 ```typescript
 import { createDeepAgent } from "deepagents";
 import { ChatAnthropic } from "@langchain/anthropic";
-import { VfsSandbox } from "@langchain/node-vfs";
+import { VfsBackend } from "@langchain/node-vfs";
 
-const sandbox = await VfsSandbox.create({
+const backend = await VfsBackend.create({
   initialFiles: {
     "/src/index.js": "console.log('Hello from VFS!')",
   },
@@ -43,14 +43,14 @@ try {
   const agent = createDeepAgent({
     model: new ChatAnthropic({ model: "claude-sonnet-4-6" }),
     systemPrompt: "You are a coding assistant with VFS access.",
-    backend: sandbox,
+    backend,
   });
 
   const result = await agent.invoke({
-    messages: [{ role: "user", content: "Run the index.js file" }],
+    messages: [{ role: "user", content: "Explain what /src/index.js does" }],
   });
 } finally {
-  await sandbox.stop();
+  await backend.stop();
 }
 ```
 
@@ -58,18 +58,18 @@ try {
 ## 独立使用
 
 ```typescript
-import { VfsSandbox } from "@langchain/node-vfs";
+import { VfsBackend } from "@langchain/node-vfs";
 
-const sandbox = await VfsSandbox.create({
+const backend = await VfsBackend.create({
   initialFiles: {
     "/src/index.js": "console.log('Hello from VFS!')",
   },
 });
 
-const result = await sandbox.execute("node /src/index.js");
-console.log(result.output); // "Hello from VFS!"
+const result = await backend.read("/src/index.js");
+console.log(result.content); // "console.log('Hello from VFS!')"
 
-await sandbox.stop();
+await backend.stop();
 ```
 
 
@@ -78,31 +78,28 @@ await sandbox.stop();
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `mountPath` | `string` | `"/vfs"` | 虚拟文件系统的挂载路径 |
-| `timeout` | `number` | `30000` | 命令执行超时时间，单位毫秒 |
 | `initialFiles` | `Record<string, string \| Uint8Array>` | - | 用于初始化 VFS 的文件 |
 
 ## 工作原理
 
-VFS 采用混合方式，以获得最大的兼容性：
-
 1. **文件存储**：文件通过虚拟文件系统存储在内存中
-2. **命令执行**：执行命令时，文件会同步到一个临时目录，命令运行后，变更再同步回 VFS
-3. **回退模式**：如果 `node-vfs-polyfill` 不可用，会回退为同时使用临时目录进行存储和执行
+2. **文件操作**：`read`、`ls`、`grep` 和 `glob` 直接对 VFS 路径进行操作
+3. **隔离**：路径被限制在虚拟工作区根目录下
 
-这样既保留了内存存储的优点，隔离和速度，又能保持完整的 shell 命令执行支持。
+该 backend 不会在宿主机上执行 shell 命令。
 
 ## 文件操作
 
 ```typescript
 // Upload files
 const encoder = new TextEncoder();
-await sandbox.uploadFiles([
+await backend.uploadFiles([
   ["src/app.js", encoder.encode("console.log('Hi')")],
   ["package.json", encoder.encode('{"name": "test"}')],
 ]);
 
 // Download files
-const results = await sandbox.downloadFiles(["src/app.js"]);
+const results = await backend.downloadFiles(["src/app.js"]);
 for (const result of results) {
   if (result.content) {
     console.log(new TextDecoder().decode(result.content));
@@ -114,49 +111,53 @@ for (const result of results) {
 ## Factory functions
 
 ```typescript
-import { createVfsSandboxFactory, createVfsSandboxFactoryFromSandbox } from "@langchain/node-vfs";
+import {
+  VfsBackend,
+  createVfsBackendFactory,
+  createVfsBackendFactoryFromBackend,
+} from "@langchain/node-vfs";
 
-// Create new sandbox per invocation
-const factory = createVfsSandboxFactory({
+// Create a new backend per invocation
+const factory = createVfsBackendFactory({
   initialFiles: { "/README.md": "# Hello" },
 });
 
-// Or reuse an existing sandbox across invocations
-const sandbox = await VfsSandbox.create();
-const reuseFactory = createVfsSandboxFactoryFromSandbox(sandbox);
+// Or reuse an existing backend across invocations
+const backend = await VfsBackend.create();
+const reuseFactory = createVfsBackendFactoryFromBackend(backend);
 ```
 
 
 ## 错误处理
 
 ```typescript
-import { VfsSandboxError } from "@langchain/node-vfs";
+import { VfsBackend, VfsSandboxError } from "@langchain/node-vfs";
 
 try {
-  await sandbox.execute("some-command");
+  const backend = await VfsBackend.create();
+  await backend.write("/notes.txt", "hello");
 } catch (error) {
   if (error instanceof VfsSandboxError) {
     switch (error.code) {
       case "NOT_INITIALIZED":
-        // Handle uninitialized sandbox
+        // Handle uninitialized backend
         break;
-      case "COMMAND_TIMEOUT":
-        // Handle timeout
+      case "INITIALIZATION_FAILED":
+        // Handle initialization failures
         break;
     }
   }
 }
 ```
 
+
 ### 错误码
 
 | Code | Description |
 |------|-------------|
-| `NOT_INITIALIZED` | Sandbox 未初始化 |
-| `ALREADY_INITIALIZED` | Sandbox 已初始化 |
+| `NOT_INITIALIZED` | Backend 未初始化 |
+| `ALREADY_INITIALIZED` | Backend 已初始化 |
 | `INITIALIZATION_FAILED` | 初始化 VFS 失败 |
-| `COMMAND_TIMEOUT` | 命令执行超时 |
-| `COMMAND_FAILED` | 命令执行失败 |
 | `FILE_OPERATION_FAILED` | 文件操作失败 |
 | `NOT_SUPPORTED` | 当前环境不支持 VFS |
 
@@ -171,7 +172,7 @@ try {
 **不太适合的场景：**
 - 需要真正容器隔离的生产工作负载
 - 跨会话持久化存储
-- 重计算任务，没有资源限制
+- 运行 shell 命令或代码（请改用 sandbox 提供商）
 
 ## 未来，原生 Node.js VFS
 
