@@ -16,9 +16,9 @@ integration:
 - **支持 LangGraph**：自动检测 LangGraph 节点，并记录 `AGENT_STARTING` / `AGENT_COMPLETED` 事件以及顶层 `INVOCATION_STARTING` / `INVOCATION_COMPLETED` 边界，术语与 [Google ADK 的 `BigQueryAgentAnalyticsPlugin`](https://github.com/google/adk-python/blob/main/src/google/adk/plugins/bigquery_agent_analytics_plugin.py) 保持一致
 - **自动创建分析视图**：为每种事件类型创建一个使用强类型列的 `CREATE OR REPLACE VIEW`，例如使用 `v_llm_response.usage_total_tokens` 而不是 `JSON_VALUE(...)`
 - **自动升级 schema**：对现有表执行增量式 `ALTER TABLE ADD COLUMN`，并通过 schema 版本标签做门控，保证每个版本最多运行一次
-- **子代理归因**：当元数据中没有显式设置 `agent` 时，BigQuery 中的 `agent` 列会自动从 `langgraph_node` 推导出来，因此多代理图可以在无需用户修改的情况下按子代理打标
+- **subagent 归因**：当元数据中没有显式设置 `agent` 时，BigQuery 中的 `agent` 列会自动从 `langgraph_node` 推导出来，因此 multi-agent 图可以在无需用户修改的情况下按 subagent 打标
 - **丰富的 LLM 遥测数据**：记录 token 用量（`prompt_tokens` / `completion_tokens` / `total_tokens` / `cached_content_token_count`）、`model_version`、完整的 `usage_metadata`、`cache_metadata`，以及 `LLM_REQUEST` 上的 `llm_config`（temperature、top_p 等）和 `tools`
-- **延迟跟踪**：内置所有 LLM 和工具调用的延迟测量
+- **延迟追踪**：内置所有 LLM 和工具调用的延迟测量
 - **事件过滤**：支持可配置的 allowlist / denylist，并提供可选的 `skip_internal_chain_events` 启发式过滤，以丢弃诸如 `ChannelWrite`、`RunnableLambda` 等噪声框架链事件，同时不破坏追踪连续性
 - **图上下文管理器**：提供显式的 `INVOCATION_*` 边界和准确计时
 - **请求间调用 `flush()`**：在不销毁处理器的情况下排空队列
@@ -43,7 +43,7 @@ pip install "langchain-google-community[bigquery]" langchain langchain-google-ge
 ## 前置条件
 
 1. 已启用 **BigQuery API** 的 **Google Cloud Project**。
-2. **BigQuery Dataset**：在使用回调处理器之前，先创建一个用于存储日志表的数据集。如果表不存在，回调处理器会在该数据集中自动创建所需的事件表。
+2. **BigQuery Dataset**：在使用回调处理器之前，先创建一个用于存储日志表的 dataset。如果表不存在，回调处理器会在该 dataset 中自动创建所需的事件表。
 3. **Google Cloud Storage Bucket（可选）**：如果打算记录多模态内容，例如图片、音频等，建议创建 GCS bucket 以卸载大文件。
 4. **身份验证**：
     - 本地：运行 `gcloud auth application-default login`。
@@ -59,9 +59,9 @@ pip install "langchain-google-community[bigquery]" langchain langchain-google-ge
 
 ## 与 LangGraph agent 一起使用
 
-要将 `BigQueryCallbackHandler` 用于 LangGraph agent，请使用 Google Cloud 项目 ID 和数据集 ID 实例化它。处理器会在首次运行时创建事件表，以及按事件类型划分的分析视图。使用 `graph_context()` 方法跟踪顶层调用边界，它会在进入时发出 `INVOCATION_STARTING`，在结束时发出 `INVOCATION_COMPLETED`，如果发生异常则发出 `INVOCATION_ERROR`，并附带准确的延迟信息。
+要将 `BigQueryCallbackHandler` 用于 LangGraph agent，请使用 Google Cloud 项目 ID 和 dataset ID 实例化它。处理器会在首次运行时创建事件表，以及按事件类型划分的分析视图。使用 `graph_context()` 方法追踪顶层调用边界，它会在进入时发出 `INVOCATION_STARTING`，在结束时发出 `INVOCATION_COMPLETED`，如果发生异常则发出 `INVOCATION_ERROR`，并附带准确的延迟信息。
 
-调用 agent 时，通过 `config` 对象中的 `metadata` 字典传入 `session_id`、`user_id`，以及可选的 `agent`。如果未设置 `agent`，处理器会自动从 `metadata['langgraph_node']` 推导它，从而将每个子代理的事件正确归因。
+调用 agent 时，通过 `config` 对象中的 `metadata` 字典传入 `session_id`、`user_id`，以及可选的 `agent`。如果未设置 `agent`，处理器会自动从 `metadata['langgraph_node']` 推导它，从而将每个 subagent 的事件正确归因。
 
 <Note>
   LangGraph 的 `graph_name` 和 `graph_context()` 等功能需要 `langchain-google-community>=4.0.0`。
@@ -241,7 +241,7 @@ if __name__ == "__main__":
 </ParamField>
 
 <ParamField body="custom_tags" type="dict[str, Any]" default="{}">
-  写入每一事件行 `attributes.custom_tags` 的静态标签。适合按部署、群组或实验对仪表盘进行切片（例如 `{"env": "prod", "agent_role": "sales"}`）。
+  写入每一事件行 `attributes.custom_tags` 的静态标签。适合按部署、群组或 experiment 对仪表盘进行切片（例如 `{"env": "prod", "agent_role": "sales"}`）。
 </ParamField>
 
 <ParamField body="log_session_metadata" type="bool" default="True">
@@ -261,7 +261,7 @@ if __name__ == "__main__":
 </ParamField>
 
 <ParamField body="view_prefix" type="str" default="v">
-  自动创建的视图名称前缀（`v_llm_request`、`v_tool_completed` 等）。当多个处理器实例共享同一数据集时，按表设置以避免冲突。
+  自动创建的视图名称前缀（`v_llm_request`、`v_tool_completed` 等）。当多个处理器实例共享同一 dataset 时，按表设置以避免冲突。
 </ParamField>
 
 以下代码示例展示了如何为 BigQuery 回调处理器定义带事件过滤的配置：
@@ -385,19 +385,19 @@ GROUP BY agent;
 每个 schema 版本最多运行一次。**绝不**删除、重命名或更改列类型。
 可通过 `auto_schema_upgrade=False` 禁用。
 
-## 子代理归因
+## subagent 归因
 
-对于多代理 LangGraph 部署，BigQuery 的 `agent` 列会按以下回退链
+对于 multi-agent LangGraph 部署，BigQuery 的 `agent` 列会按以下回退链
 自动推导：
 
 1. `metadata["agent"]`：用户显式提供的值（优先级最高）
 2. `metadata["langgraph_node"]`：当前活跃的 LangGraph 节点，因此每个
-   子代理的事件都会打上该节点名称
+   subagent 的事件都会打上该节点名称
 3. `metadata["checkpoint_ns"]`：LangGraph checkpoint 命名空间
 4. `handler.graph_name`：顶层 `INVOCATION_*` 事件的回退值
 
-因此，多代理图（例如 supervisor → `TheCritic`、`TheMeteo` 等）产生的遥测数据中，
-每个事件都会归因到发起它的子代理，无需任何用户改动。
+因此，multi-agent 图（例如 supervisor → `TheCritic`、`TheMeteo` 等）产生的遥测数据中，
+每个事件都会归因到发起它的 subagent，无需任何用户改动。
 
 ## 事件类型与负载
 
@@ -420,7 +420,7 @@ GROUP BY agent;
 
 ### LLM 交互
 
-这些事件跟踪发送给 LLM 的原始请求以及从 LLM 收到的响应。
+这些事件追踪发送给 LLM 的原始请求以及从 LLM 收到的响应。
 
 | 事件类型 | 内容（JSON）结构 | 属性（JSON） |
 |---|---|---|
@@ -428,11 +428,11 @@ GROUP BY agent;
 | `LLM_RESPONSE` | `{"response": "<generation text>"}` | `{"usage": {"prompt_tokens": 100, "completion_tokens": 25, "total_tokens": 125}, "model_version": "gemini-2.5-flash-001", "usage_metadata": {"cached_content_token_count": 30, ...}, "cache_metadata": {...}}` |
 | `LLM_ERROR` | `{"data": null}`（实际的异常文本位于 `error_message` 列） | `{}` |
 
-### 子代理（LangGraph 节点）与调用生命周期
+### subagent（LangGraph 节点）与调用生命周期
 
 这些事件来自 LangGraph 的节点和图上下文生命周期。
 当没有显式设置 `agent` 时，`agent` 会自动从 `metadata['langgraph_node']` 推导，
-因此事件会按子代理打标。
+因此事件会按 subagent 打标。
 
 | 事件类型 | 说明 |
 |---|---|
@@ -441,7 +441,7 @@ GROUP BY agent;
 
 ### 工具使用
 
-这些事件跟踪 agent 对工具的执行。工具名称也会出现在
+这些事件追踪 agent 对工具的执行。工具名称也会出现在
 `attributes.tool_name` 中，并且（对于自动视图）会作为强类型的 `tool_name` 列暴露。
 
 | 事件类型 | 内容（JSON）结构 |
@@ -463,7 +463,7 @@ LangGraph 节点改用上面列出的 `INVOCATION_*` / `AGENT_*` 事件）。
 
 ### Retriever 使用
 
-这些事件跟踪 retriever 的执行。
+这些事件追踪 retriever 的执行。
 
 | 事件类型 | 内容（JSON）结构 |
 |---|---|
@@ -693,7 +693,7 @@ https://lookerstudio.google.com/reporting/create?c.reportId=f1c5b513-3095-44f8-9
 
 ## LangGraph 集成
 
-`BigQueryCallbackHandler` 为 LangGraph agent 提供增强支持，包括自动节点检测、图级跟踪和延迟测量。
+`BigQueryCallbackHandler` 为 LangGraph agent 提供增强支持，包括自动节点检测、图级追踪和延迟测量。
 
 ### LangGraph 事件类型
 
@@ -748,9 +748,9 @@ with handler.graph_context("my_agent", metadata=run_metadata):
     )
 ```
 
-### 延迟跟踪
+### 延迟追踪
 
-回调处理器会自动跟踪所有操作的延迟，并将测量结果存储在 `latency_ms` JSON 列中：
+回调处理器会自动追踪所有操作的延迟，并将测量结果存储在 `latency_ms` JSON 列中：
 
 ```sql
 -- Query latency by event type
