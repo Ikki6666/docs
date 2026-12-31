@@ -31,7 +31,7 @@ Interrupts 的工作方式是在图节点的任意位置调用 `interrupt()` 函
 - **Interrupt payload 以 `__interrupt__` 呈现：** 传给 `interrupt()` 的值会通过 `__interrupt__` 字段返回给调用方，让你知道图在等待什么。
 :::
 
-你选择的 `thread_id` 实际上就是持久游标。复用它恢复同一个 checkpoint；使用新值会启动一个状态为空的全新 thread。
+你选择的 `thread_id` 实际上就是持久游标。当该 checkpoint 仍然存在时，复用它恢复同一个 checkpoint；使用新值会启动一个状态为空的全新 thread。内存 checkpointer 会在重启时丢失 checkpoint，因此请使用持久化 checkpointer，以便在重启后或从另一个进程恢复。参见 [checkpointers](/oss/langgraph/checkpointers)。
 
 <a id="pause-using-interrupt"></a>
 
@@ -417,7 +417,7 @@ def approval_node(state: State) -> Command[Literal["proceed", "cancel"]]:
     })
 
     # Route based on the response
-    if is_approved:
+    if is_approved is True:
         return Command(goto="proceed")  # Runs after the resume payload is provided
     else:
         return Command(goto="cancel")
@@ -436,7 +436,7 @@ const approvalNode: typeof State.Node = (state) => {
   });
 
   // Route based on the response
-  if (isApproved) {
+  if (isApproved === true) {
     return new Command({ goto: "proceed" }); // Runs after the resume payload is provided
   } else {
     return new Command({ goto: "cancel" });
@@ -446,6 +446,8 @@ const approvalNode: typeof State.Node = (state) => {
 :::
 
 :::python
+仅当 resume 值为精确的 `True` 时，节点才会继续执行。如果没有[响应模式](#define-an-interrupt-response-schema)，LangGraph 不会校验 resume 值，而在 Python 中，像 `"no"` 这样的字符串为真值。`is True` 比较会将其他所有值路由到 `cancel`。
+
 恢复图时，传入 `True` 表示批准，传入 `False` 表示拒绝：
 ```python
 # To approve
@@ -457,6 +459,8 @@ graph.stream_events(Command(resume=False), config=config, version="v3").output
 :::
 
 :::js
+仅当 resume 值精确等于 `true` 时，节点才会继续执行。如果没有[响应模式](#define-an-interrupt-response-schema)，LangGraph 不会校验 resume 值，而在 JavaScript 中，像 `"no"` 这样的字符串为真值。`=== true` 比较会将其他所有值路由到 `cancel`。
+
 恢复图时，传入 `true` 表示批准，传入 `false` 表示拒绝：
 ```typescript
 // To approve
@@ -500,7 +504,7 @@ await graph.invoke(new Command({ resume: false }), config);
           question: "Approve this action?",
           details: state.actionDetails,
         });
-        return new Command({ goto: decision ? "proceed" : "cancel" });
+        return new Command({ goto: decision === true ? "proceed" : "cancel" });
       }, { ends: ['proceed', 'cancel'] })
       .addNode("proceed", () => ({ status: "approved" }))
       .addNode("cancel", () => ({ status: "rejected" }))
@@ -1148,6 +1152,28 @@ async function nodeA(state: State) {
 ```
 :::
 
+<a id="failed-nodes-keep-their-resume-value"></a>
+
+### 失败的节点会保留其 resume 值
+
+当节点在 @[`interrupt`] 返回后抛出错误时，checkpoint 会保留该 resume 值。该节点的下一次运行会收到已保存的值，即使你使用不同的值恢复也是如此。例如，如果审阅者发送 `"approve"`，随后节点失败，那么使用 `"deny"` 恢复时，@[`interrupt`] 仍会返回 `"approve"`。
+
+:::python
+
+- 若要使用相同的答案重试，请使用 `None` 和相同的 thread ID 调用图。
+- 若要请求新的答案，请捕获 @[`interrupt`] 返回后抛出的错误（不要包裹 @[`interrupt`] 调用本身），在 state 中返回错误标志，并使用条件边再次调用该节点。新的调用会再次命中 @[`interrupt`]，并可以接受不同的 resume 值。参见 [校验人工输入](#validating-human-input)。
+
+如果某个值未通过 `response_schema` 校验，请使用修正后的值再次恢复，而不要使用 `None`，因为它可能会重放无效值。参见 [定义 interrupt 响应模式](#define-an-interrupt-response-schema)。
+:::
+
+:::js
+
+- 若要使用相同的答案重试，请使用 `null` 和相同的 thread ID 调用图。
+- 若要请求新的答案，请捕获 @[`interrupt`] 返回后抛出的错误（不要包裹 @[`interrupt`] 调用本身），在 state 中返回错误标志，并使用条件边再次调用该节点。新的调用会再次命中 @[`interrupt`]，并可以接受不同的 resume 值。参见 [校验人工输入](#validating-human-input)。
+
+如果某个值未通过 `responseSchema` 校验，请使用修正后的值再次恢复，而不要使用 `null`，因为它可能会重放无效值。参见 [定义 interrupt 响应模式](#define-an-interrupt-response-schema)。
+:::
+
 <a id="do-not-reorder-interrupt-calls-within-a-node"></a>
 
 ### 不要在节点内重排 `interrupt` 调用的顺序
@@ -1426,7 +1452,7 @@ def node_a(state: State):
     # Approval gates this side effect; retries still need idempotency
     approved = interrupt("Approve this change?")
 
-    if approved:
+    if approved is True:
         db.create_audit_log(
             user_id=state["user_id"],
             action="approved"
@@ -1444,7 +1470,7 @@ def approval_node(state: State):
 def notification_node(state: State):
     # ✅ Good: side effect happens in a separate node
     # Approval gates this side effect; retries still need idempotency
-    if (state.approved):
+    if state["approved"] is True:
         send_notification(
             user_id=state["user_id"],
             status="approved"
@@ -1477,7 +1503,7 @@ const nodeA: GraphNode<typeof State> = async (state) => {
   // Approval gates this side effect; retries still need idempotency
   const approved = interrupt("Approve this change?");
 
-  if (approved) {
+  if (approved === true) {
     await db.createAuditLog({
       userId: state.userId,
       action: "approved"
@@ -1498,7 +1524,7 @@ const approvalNode: GraphNode<typeof State> = async (state) => {
 const notificationNode: GraphNode<typeof State> = async (state) => {
   // ✅ Good: side effect happens in a separate node
   // Approval gates this side effect; retries still need idempotency
-  if (state.approved) {
+  if (state.approved === true) {
     await sendNotification({
       userId: state.userId,
       status: "approved",
