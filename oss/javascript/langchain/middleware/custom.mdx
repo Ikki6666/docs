@@ -122,7 +122,6 @@ const createRetryMiddleware = (maxRetries: number = 3) => {
           }
           console.log(`Retry ${attempt + 1}/${maxRetries} after error: ${e}`);
         }
-
       }
       throw new Error("Unreachable");
     },
@@ -142,7 +141,155 @@ node-style 和 wrap-style hooks 都可以更新 agent state。它们的机制不
 - **Wrap-style hooks** (`wrapModelCall`, `wrapToolCall`): 对 model 调用来说，直接返回一个 [`Command`](https://reference.langchain.com/javascript/langchain-langgraph/index/Command)，把状态更新和 model 响应一起注入；对 tool 调用来说，直接返回一个 [`Command`](https://reference.langchain.com/javascript/langchain-langgraph/index/Command)。当你需要根据 model 或 tool 调用期间运行的逻辑来跟踪或更新 state 时就用它们，比如 summarization 触发点、usage metadata，或者从 request/response 计算出的自定义字段。
 
 
-## 自定义 state schema
+### Node-style hooks
+
+从 node-style hook 返回一个 dict，就可以把更新合并进 agent state。dict 的键会映射到 state 字段。
+
+
+
+```typescript
+import { createMiddleware } from "langchain";
+import * as z from "zod";
+
+const trackingStateSchema = z.object({
+  modelCallCount: z.number().default(0),
+});
+
+const incrementAfterModel = createMiddleware({
+  name: "incrementAfterModel",
+  stateSchema: trackingStateSchema,
+  afterModel: (state) => {
+    return { modelCallCount: state.modelCallCount + 1 };
+  },
+});
+```
+
+
+
+### Wrap-style hooks
+
+
+
+从 `wrapModelCall` 直接返回一个 [`Command`](https://reference.langchain.com/javascript/langchain-langgraph/index/Command)，就可以在 model 调用层注入状态更新：
+
+```typescript
+import * as z from "zod";
+import { createMiddleware } from "langchain";
+import { Command } from "@langchain/langgraph";
+
+const usageTrackingStateSchema = z.object({
+  lastModelCallTokens: z.number().optional(),
+});
+
+const trackUsage = createMiddleware({
+  name: "trackUsage",
+  stateSchema: usageTrackingStateSchema,
+  wrapModelCall: async (request, handler) => {
+    const response = await handler(request);
+    return new Command({ update: { lastModelCallTokens: 150 } });
+  },
+});
+```
+
+
+
+[`Command`](https://reference.langchain.com/javascript/langchain-langgraph/index/Command) 会沿着 graph 的 reducer 传递，所以更新会正确应用，messages 是追加式的，而不是覆盖已有 state。
+
+#### 组合多个 middleware
+
+
+
+当多个 middleware 层都返回响应时，框架会传递最后生成的 `AIMessage`：
+
+- **AIMessage 会继续往外传**：每个 middleware 的 `handler()` 接收到的都是上一层 middleware 产生的 `AIMessage`。当某个 middleware 返回 `AIMessage` 时，它会成为下一层 handler 的输入。
+- **没有 message 更新的 Command 会透传**：如果 middleware 返回的 `Command` 没有更新 `messages`，框架会把它当成 message 流里的 no-op。下一层 handler 接收到的仍是返回该 `Command` 之前的 middleware 的 `AIMessage`。
+- **reducer 行为和重试安全**：Command 仍然会通过 reducer 应用（messages 追加，冲突时 outer wins）。重试逻辑会丢弃更早调用产生的 command。
+
+
+
+
+
+```typescript
+import * as z from "zod";
+import { createMiddleware } from "langchain";
+import { Command, StateSchema, ReducedValue } from "@langchain/langgraph";
+import { AIMessage, SystemMessage } from "@langchain/core/messages";
+
+/** Last-wins reducer: when both middleware write, outer overwrites inner. */
+const customMiddlewareStateSchema = new StateSchema({
+  traceLayer: new ReducedValue(
+    z.string().optional(),
+    { reducer: (a, b) => b },
+  ),
+});
+
+const outerMiddleware = createMiddleware({
+  name: "OuterMiddleware",
+  stateSchema: customMiddlewareStateSchema,
+  wrapModelCall: async (_request, handler) => {
+    await handler(_request);
+    return new Command({
+      update: {
+        traceLayer: "outer",
+        messages: [new SystemMessage({ content: "[Outer ran]" })],
+      },
+    });
+  },
+});
+
+const innerMiddleware = createMiddleware({
+  name: "InnerMiddleware",
+  stateSchema: customMiddlewareStateSchema,
+  wrapModelCall: async (_request, handler) => {
+    await handler(_request);
+    return new Command({
+      update: {
+        traceLayer: "inner",
+        messages: [new SystemMessage({ content: "[Inner ran]" })],
+      },
+    });
+  },
+});
+```
+
+
+
+## 创建 middleware
+
+
+
+
+
+`createMiddleware` 接受两个配置字段，agent factory 会在编译时读取它们：
+
+- `stateSchema` - 用自定义字段扩展 agent state。见 [Custom state schema](#custom-state-schema)。
+- `tools` - 注册 middleware 自带的额外 tools。
+
+
+
+
+使用 `createMiddleware` 函数定义自定义 middleware：
+
+```typescript
+import { createMiddleware } from "langchain";
+
+const loggingMiddleware = createMiddleware({
+  name: "LoggingMiddleware",
+  beforeModel: (state) => {
+    console.log(`About to call model with ${state.messages.length} messages`);
+    return;
+  },
+  afterModel: (state) => {
+    const lastMessage = state.messages[state.messages.length - 1];
+    console.log(`Model returned: ${lastMessage.text}`);
+    return;
+  },
+});
+```
+
+
+
+## 自定义 state schema {#custom-state-schema}
 
 如果你的 middleware 需要在多个 hook 之间跟踪 state，就可以让 middleware 通过自定义属性扩展 agent 的 state。这样 middleware 就可以：
 
@@ -203,9 +350,9 @@ import { StateSchema } from "@langchain/langgraph";
 import * as z from "zod";
 
 const PrivateState = new StateSchema({
-  // 公共字段 - 会包含在 invoke 结果里
+  // Public field - included in invoke result
   publicCounter: z.number().default(0),
-  // 私有字段 - 不会包含在 invoke 结果里
+  // Private field - excluded from invoke result
   _internalFlag: z.boolean().default(false),
 });
 
@@ -213,7 +360,7 @@ const middleware = createMiddleware({
   name: "ExampleMiddleware",
   stateSchema: PrivateState,
   afterModel: (state) => {
-    // 执行期间两个字段都可以访问
+    // Both fields are accessible during execution
     if (state._internalFlag) {
       return { publicCounter: state.publicCounter + 1 };
     }
@@ -226,7 +373,7 @@ const result = await agent.invoke({
   publicCounter: 0
 });
 
-// result 只包含 publicCounter，不包含 _internalFlag
+// result only contains publicCounter, not _internalFlag
 console.log(result.publicCounter); // 1
 console.log(result._internalFlag); // undefined
 ```
@@ -258,10 +405,10 @@ const userContextMiddleware = createMiddleware({
   name: "UserContextMiddleware",
   contextSchema,
   wrapModelCall: (request, handler) => {
-    // 从 runtime 访问 context
+    // Access context from runtime
     const { userId, tenantId } = request.runtime.context;
 
-    // 把用户上下文加到 system message
+    // Add user context to system message
     const contextText = `User ID: ${userId}, Tenant: ${tenantId}`;
     const newSystemMessage = request.systemMessage.concat(contextText);
 
@@ -281,7 +428,7 @@ const agent = createAgent({
 
 const result = await agent.invoke(
   { messages: [new HumanMessage("Hello")] },
-  // 必填字段（userId, tenantId）必须提供
+  // Required fields (userId, tenantId) must be provided
   {
     context: {
       userId: "user-123",
@@ -294,7 +441,7 @@ const result = await agent.invoke(
 **必填 context 字段**：当你在 `contextSchema` 中定义了必填字段（没有 `.optional()` 或 `.default()` 的字段）时，TypeScript 会强制要求这些字段必须在 `agent.invoke()` 调用里提供。这可以保证类型安全，并防止因为缺少必填 context 而产生 runtime 错误。
 
 ```typescript
-// 如果缺少 userId 或 tenantId，这里会产生 TypeScript 错误
+// This will cause a TypeScript error if userId or tenantId are missing
 const result = await agent.invoke(
   { messages: [new HumanMessage("Hello")] },
   { context: { userId: "user-123" } } // Error: tenantId is required
@@ -462,7 +609,7 @@ import { createAgent, createMiddleware } from "langchain";
 const toolSelectorMiddleware = createMiddleware({
   name: "ToolSelector",
   wrapModelCall: (request, handler) => {
-    // 根据 state/context 选择一个小而相关的 tools 子集
+    // Select a small, relevant subset of tools based on state/context
     const relevantTools = selectRelevantTools(request.state, request.runtime);
     const modifiedRequest = { ...request, tools: relevantTools };
     return handler(modifiedRequest);
@@ -497,7 +644,7 @@ const agent = createAgent({
 ```typescript
 import { createMiddleware, SystemMessage, createAgent } from "langchain";
 
-// Middleware 1：使用简单拼接的 systemMessage
+// Middleware 1: Uses systemMessage with simple concatenation
 const myMiddleware = createMiddleware({
   name: "MyMiddleware",
   wrapModelCall: async (request, handler) => {
@@ -508,7 +655,7 @@ const myMiddleware = createMiddleware({
   },
 });
 
-// Middleware 2：使用结构化内容的 systemMessage（保留结构）
+// Middleware 2: Uses systemMessage with structured content (preserves structure)
 const myOtherMiddleware = createMiddleware({
   name: "MyOtherMiddleware",
   wrapModelCall: async (request, handler) => {
@@ -561,152 +708,6 @@ new SystemMessage({
 - [Middleware API reference](https://reference.langchain.com/python/langchain/middleware/)
 - [Built-in middleware](/oss/javascript/langchain/middleware/built-in)
 - [Testing agents](/oss/javascript/langchain/test/)
-
-### Node-style hooks
-
-从 node-style hook 返回一个 dict，就可以把更新合并进 agent state。dict 的键会映射到 state 字段。
-
-
-
-```typescript
-import { createMiddleware } from "langchain";
-import * as z from "zod";
-
-const trackingStateSchema = z.object({
-  modelCallCount: z.number().default(0),
-});
-
-const incrementAfterModel = createMiddleware({
-  name: "incrementAfterModel",
-  stateSchema: trackingStateSchema,
-  afterModel: (state) => {
-    return { modelCallCount: state.modelCallCount + 1 };
-  },
-});
-```
-
-
-
-### Wrap-style hooks
-
-
-
-从 `wrapModelCall` 直接返回一个 [`Command`](https://reference.langchain.com/javascript/langchain-langgraph/index/Command)，就可以在 model 调用层注入状态更新：
-
-```typescript
-import * as z from "zod";
-import { createMiddleware } from "langchain";
-import { Command } from "@langchain/langgraph";
-
-const usageTrackingStateSchema = z.object({
-  lastModelCallTokens: z.number().optional(),
-});
-
-const trackUsage = createMiddleware({
-  name: "trackUsage",
-  stateSchema: usageTrackingStateSchema,
-  wrapModelCall: async (request, handler) => {
-    const response = await handler(request);
-    return new Command({ update: { lastModelCallTokens: 150 } });
-  },
-});
-```
-
-
-
-[`Command`](https://reference.langchain.com/javascript/langchain-langgraph/index/Command) 会沿着 graph 的 reducer 传递，所以更新会正确应用，messages 是追加式的，而不是覆盖已有 state。
-
-#### 组合多个 middleware
-
-
-
-当多个 middleware 层都返回响应时，框架会传递最后生成的 `AIMessage`：
-
-- **AIMessage 会继续往外传**：每个 middleware 的 `handler()` 接收到的都是上一层 middleware 产生的 `AIMessage`。当某个 middleware 返回 `AIMessage` 时，它会成为下一层 handler 的输入。
-- **没有 message 更新的 Command 会透传**：如果 middleware 返回的 `Command` 没有更新 `messages`，框架会把它当成 message 流里的 no-op。下一层 handler 接收到的仍是返回该 `Command` 之前的 middleware 的 `AIMessage`。
-- **reducer 行为和重试安全**：Command 仍然会通过 reducer 应用（messages 追加，冲突时 outer wins）。重试逻辑会丢弃更早调用产生的 command。
-
-
-
-
-
-```typescript
-import * as z from "zod";
-import { createMiddleware } from "langchain";
-import { Command, StateSchema, ReducedValue } from "@langchain/langgraph";
-import { AIMessage, SystemMessage } from "@langchain/core/messages";
-
-/** last-wins reducer：两个 middleware 都写时，外层覆盖内层。 */
-const customMiddlewareStateSchema = new StateSchema({
-  traceLayer: new ReducedValue(
-    z.string().optional(),
-    { reducer: (a, b) => b },
-  ),
-});
-
-const outerMiddleware = createMiddleware({
-  name: "OuterMiddleware",
-  stateSchema: customMiddlewareStateSchema,
-  wrapModelCall: async (_request, handler) => {
-    await handler(_request);
-    return new Command({
-      update: {
-        traceLayer: "outer",
-        messages: [new SystemMessage({ content: "[Outer ran]" })],
-      },
-    });
-  },
-});
-
-const innerMiddleware = createMiddleware({
-  name: "InnerMiddleware",
-  stateSchema: customMiddlewareStateSchema,
-  wrapModelCall: async (_request, handler) => {
-    await handler(_request);
-    return new Command({
-      update: {
-        traceLayer: "inner",
-        messages: [new SystemMessage({ content: "[Inner ran]" })],
-      },
-    });
-  },
-});
-```
-
-
-
-## 创建 middleware
-
-
-
-
-
-`createMiddleware` 接受两个配置字段，agent factory 会在编译时读取它们：
-
-- `stateSchema` - 用自定义字段扩展 agent state。见 [Custom state schema](#custom-state-schema)。
-- `tools` - 注册 middleware 自带的额外 tools。
-
-
-
-
-使用 `createMiddleware` 函数定义自定义 middleware：
-
-```typescript
-import { createMiddleware } from "langchain";
-
-const loggingMiddleware = createMiddleware({
-  name: "LoggingMiddleware",
-  beforeModel: (state) => {
-    console.log(`About to call model with ${state.messages.length} messages`);
-    return;
-  },
-  afterModel: (state) => {
-    const lastMessage = state.messages[state.messages.length - 1];
-    console.log(`Model returned: ${lastMessage.text}`);
-    return;
-  },
-});
-```
 
 ---
 
