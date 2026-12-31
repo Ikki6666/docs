@@ -200,291 +200,7 @@ node-style 和 wrap-style hooks 都可以更新 agent state。它们的机制不
 
 
 
-### Node-style hooks
-
-从 node-style hook 返回一个 dict，就可以把更新合并进 agent state。dict 的键会映射到 state 字段。
-
-```python
-from langchain.agents.middleware import after_model, AgentState
-from langgraph.runtime import Runtime
-from typing import Any
-from typing_extensions import NotRequired
-
-
-class TrackingState(AgentState):
-    model_call_count: NotRequired[int]
-
-
-@after_model(state_schema=TrackingState)
-def increment_after_model(state: TrackingState, runtime: Runtime) -> dict[str, Any] | None:
-    return {"model_call_count": state.get("model_call_count", 0) + 1}
-```
-
-
-
-
-
-### Wrap-style hooks
-
-从 `wrap_model_call` 返回一个带 [`Command`](https://reference.langchain.com/python/langgraph/types/Command) 的 [`ExtendedModelResponse`](https://reference.langchain.com/python/langchain/agents/middleware/types/ExtendedModelResponse)，就可以在 model 调用层注入状态更新：
-
-```python
-from typing import Callable
-from langchain.agents.middleware import (
-    wrap_model_call,
-    ModelRequest,
-    ModelResponse,
-    AgentState,
-    ExtendedModelResponse
-)
-from langgraph.types import Command
-from typing_extensions import NotRequired
-
-class UsageTrackingState(AgentState):
-    """Agent state with token usage tracking."""
-
-    last_model_call_tokens: NotRequired[int]
-
-
-@wrap_model_call(state_schema=UsageTrackingState)
-def track_usage(
-    request: ModelRequest,
-    handler: Callable[[ModelRequest], ModelResponse],
-) -> ExtendedModelResponse:
-    response = handler(request)
-    return ExtendedModelResponse(
-        model_response=response,
-        command=Command(update={"last_model_call_tokens": 150}),
-    )
-```
-
-
-
-
-
-[`Command`](https://reference.langchain.com/python/langgraph/types/Command) 会沿着 graph 的 reducer 传递，所以更新会正确应用，messages 是追加式的，而不是覆盖已有 state。
-
-#### 组合多个 middleware
-
-当多个 middleware 层都返回 `ExtendedModelResponse` 时，它们的 command 会组合起来：
-
-- **Command 通过 reducer 应用**：每个 `Command` 都会成为一条独立的 state 更新。对于 messages 来说，这意味着它们是追加式的。
-- **冲突时外层优先**：对于没有 reducer 的 state 字段，command 会按 inner-first、outer-last 的顺序应用。最外层 middleware 的值会覆盖冲突键。
-- **重试安全**：如果外层 middleware 实现了可能多次调用 `handler()` 的逻辑（比如重试），那么更早那次调用生成的 command 会被丢弃。
-
-
-
-
-
-```python
-from typing import Annotated, Callable
-
-from langchain.agents.middleware import (
-    AgentMiddleware,
-    AgentState,
-    ExtendedModelResponse,
-    ModelRequest,
-    ModelResponse,
-)
-from langchain.messages import SystemMessage
-from langgraph.types import Command
-from typing_extensions import NotRequired
-
-
-def _last_wins(_a: str, b: str) -> str:
-    """Reducer: last writer wins (outer overwrites inner)."""
-    return b
-
-
-class CustomMiddlewareState(AgentState):
-    """Agent state: trace_layer uses last-wins (outer wins), messages use additive reducer."""
-
-    # Non-reducer field with last-wins: both middleware write; outermost value wins
-    trace_layer: NotRequired[Annotated[str, _last_wins]]
-
-
-class OuterMiddleware(AgentMiddleware):
-    def wrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], ModelResponse],
-    ) -> ExtendedModelResponse:
-        response = handler(request)
-        return ExtendedModelResponse(
-            model_response=response,
-            command=Command(update={
-                "trace_layer": "outer",
-                "messages": [SystemMessage(content="[Outer ran]")],
-            }),
-        )
-
-
-class InnerMiddleware(AgentMiddleware):
-    """Adds trace_layer and message. Outer adds to same keys; trace_layer: outer wins, messages: additive."""
-
-    def wrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], ModelResponse],
-    ):
-        response = handler(request)
-        return ExtendedModelResponse(
-            model_response=response,
-            command=Command(update={
-                "trace_layer": "inner",
-                "messages": [SystemMessage(content="[Inner ran]")],
-            }),
-        )
-```
-
-
-
-
-
-## 创建 middleware
-
-你可以通过两种方式创建 middleware：
-
-<CardGroup cols={2}>
-  <Card title="基于装饰器的 middleware" icon="at" href="#decorator-based-middleware">
-    适合单个 hook，简单直接。用装饰器包装单独函数。
-  </Card>
-  <Card title="基于类的 middleware" icon="braces" href="#class-based-middleware">
-    适合更复杂的 middleware，可以包含多个 hook 或配置。
-  </Card>
-</CardGroup>
-
-### 基于装饰器的 middleware {#decorator-based-middleware}
-
-适合单个 hook，简单直接。用装饰器包装单独函数。
-
-**可用装饰器：**
-
-**Node-style:**
-- [`@before_agent`](https://reference.langchain.com/python/langchain/agents/middleware/types/before_agent) - 在 agent 开始前运行（每次调用一次）
-- [`@before_model`](https://reference.langchain.com/python/langchain/agents/middleware/types/before_model) - 在每次 model 调用前运行
-- [`@after_model`](https://reference.langchain.com/python/langchain/agents/middleware/types/after_model) - 在每次 model 响应后运行
-- [`@after_agent`](https://reference.langchain.com/python/langchain/agents/middleware/types/after_agent) - 在 agent 完成后运行（每次调用一次）
-
-**Wrap-style:**
-- [`@wrap_model_call`](https://reference.langchain.com/python/langchain/agents/middleware/types/wrap_model_call) - 用自定义逻辑包裹每次 model 调用
-- [`@wrap_tool_call`](https://reference.langchain.com/python/langchain/agents/middleware/types/wrap_tool_call) - 用自定义逻辑包裹每次 tool 调用
-
-**便捷装饰器：**
-- [`@dynamic_prompt`](https://reference.langchain.com/python/langchain/agents/middleware/types/dynamic_prompt) - 生成动态 system prompt
-
-**示例：**
-
-```python
-from langchain.agents.middleware import (
-    before_model,
-    wrap_model_call,
-    AgentState,
-    ModelRequest,
-    ModelResponse,
-)
-from langchain.agents import create_agent
-from langgraph.runtime import Runtime
-from typing import Any, Callable
-
-
-@before_model
-def log_before_model(state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
-    print(f"About to call model with {len(state['messages'])} messages")
-    return None
-
-@wrap_model_call
-def retry_model(
-    request: ModelRequest,
-    handler: Callable[[ModelRequest], ModelResponse],
-) -> ModelResponse:
-    for attempt in range(3):
-        try:
-            return handler(request)
-        except Exception as e:
-            if attempt == 2:
-                raise
-            print(f"Retry {attempt + 1}/3 after error: {e}")
-
-agent = create_agent(
-    model="gpt-6.1-sol",
-    middleware=[log_before_model, retry_model],
-    tools=[...],
-)
-```
-
-**何时使用装饰器：**
-- 只需要一个 hook
-- 没有复杂配置
-- 快速原型开发
-
-### 基于类的 middleware {#class-based-middleware}
-
-如果 middleware 需要多个 hook 或配置，类方式会更强大。当你需要为同一个 hook 定义同步和异步实现，或者想把多个 hook 组合进一个 middleware 时，使用类。
-
-
-
-`AgentMiddleware` 子类可以声明两个类属性，agent factory 会在编译时读取它们：
-
-- `state_schema` - 用自定义字段扩展 agent state。见 [Custom state schema](#custom-state-schema)。
-- `tools` - 注册 middleware 自带的额外 tools（例如待办列表 middleware 里的 `write_todos`）。
-
-
-
-
-**示例：**
-
-```python
-from langchain.agents.middleware import (
-    AgentMiddleware,
-    AgentState,
-    ModelRequest,
-    ModelResponse,
-)
-from langgraph.runtime import Runtime
-from typing import Any, Callable
-
-class LoggingMiddleware(AgentMiddleware):
-    def before_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
-        print(f"About to call model with {len(state['messages'])} messages")
-        return None
-
-    def after_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
-        print(f"Model returned: {state['messages'][-1].text}")
-        return None
-
-    async def abefore_model(
-        self, state: AgentState, runtime: Runtime
-    ) -> dict[str, Any] | None:
-        # Async version of before_model
-        return None
-
-    async def aafter_model(
-        self, state: AgentState, runtime: Runtime
-    ) -> dict[str, Any] | None:
-        # Async version of after_model
-        print(f"Model returned: {state['messages'][-1].text}")
-        return None
-
-
-agent = create_agent(
-    model="gpt-6.1-sol",
-    middleware=[LoggingMiddleware()],
-    tools=[...],
-)
-```
-
-**何时使用类：**
-- 需要为同一个 hook 同时提供同步与异步实现
-- 一个 middleware 需要多个 hook
-- 需要复杂配置（例如可配置阈值、自定义模型）
-- 需要在多个项目中复用，并在初始化时配置
-
-
-
-
-
-## 自定义 state schema {#custom-state-schema}
+## 自定义 state schema
 
 如果你的 middleware 需要在多个 hook 之间跟踪 state，就可以让 middleware 通过自定义属性扩展 agent 的 state。这样 middleware 就可以：
 
@@ -529,7 +245,7 @@ agent = create_agent(
     tools=[],
 )
 
-# Invoke with custom state
+# 带着自定义 state 调用
 result = agent.invoke({
     "messages": [HumanMessage("Hello")],
     "model_call_count": 0,
@@ -573,7 +289,7 @@ agent = create_agent(
     tools=[],
 )
 
-# Invoke with custom state
+# 带着自定义 state 调用
 result = agent.invoke({
     "messages": [HumanMessage("Hello")],
     "model_call_count": 0,
@@ -733,7 +449,7 @@ class MyMiddleware(AgentMiddleware):
 ```python
 from langchain.agents.middleware import configure_trace_policy, TracePolicy, omit_payload
 
-configure_trace_policy(TracePolicy(process_inputs=omit_payload))  # pass None to clear
+configure_trace_policy(TracePolicy(process_inputs=omit_payload))  # 传 None 可清除
 ```
 
 Middleware 自身的 `trace_policy` 会覆盖全局默认值。
@@ -828,14 +544,14 @@ def select_tools(
     request: ModelRequest,
     handler: Callable[[ModelRequest], ModelResponse],
 ) -> ModelResponse:
-    """Middleware to select relevant tools based on state/context."""
-    # Select a small, relevant subset of tools based on state/context
+    """根据 state/context 选择相关 tools 的 middleware。"""
+    # 根据 state/context 选择一个小而相关的 tools 子集
     relevant_tools = select_relevant_tools(request.state, request.runtime)
     return handler(request.override(tools=relevant_tools))
 
 agent = create_agent(
     model="gpt-6.1-sol",
-    tools=all_tools,  # All available tools need to be registered upfront
+    tools=all_tools,  # 所有可用 tools 都需要提前注册
     middleware=[select_tools],
 )
 ```
@@ -856,14 +572,14 @@ class ToolSelectorMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse:
-        """Middleware to select relevant tools based on state/context."""
-        # Select a small, relevant subset of tools based on state/context
+        """根据 state/context 选择相关 tools 的 middleware。"""
+        # 根据 state/context 选择一个小而相关的 tools 子集
         relevant_tools = select_relevant_tools(request.state, request.runtime)
         return handler(request.override(tools=relevant_tools))
 
 agent = create_agent(
     model="gpt-6.1-sol",
-    tools=all_tools,  # All available tools need to be registered upfront
+    tools=all_tools,  # 所有可用 tools 都需要提前注册
     middleware=[ToolSelectorMiddleware()],
 )
 ```
@@ -913,12 +629,12 @@ def add_cached_context(
     request: ModelRequest,
     handler: Callable[[ModelRequest], ModelResponse],
 ) -> ModelResponse:
-    # Always work with content blocks
+    # 始终使用 content blocks
     new_content = list(request.system_message.content_blocks) + [
         {
             "type": "text",
             "text": "Here is a large document to analyze:\n\n<document>...</document>",
-            # content up until this point is cached
+            # 直到这里为止的内容都会被缓存
             "cache_control": {"type": "ephemeral"}
         }
     ]
@@ -943,12 +659,12 @@ class CachedContextMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse:
-        # Always work with content blocks
+        # 始终使用 content blocks
         new_content = list(request.system_message.content_blocks) + [
             {
                 "type": "text",
                 "text": "Here is a large document to analyze:\n\n<document>...</document>",
-                "cache_control": {"type": "ephemeral"}  # This content will be cached
+                "cache_control": {"type": "ephemeral"}  # 这段内容会被缓存
             }
         ]
 
@@ -974,6 +690,286 @@ class CachedContextMiddleware(AgentMiddleware):
 - [Middleware API reference](https://reference.langchain.com/python/langchain/middleware/)
 - [Built-in middleware](/oss/python/langchain/middleware/built-in)
 - [Testing agents](/oss/python/langchain/test/)
+
+### Node-style hooks
+
+从 node-style hook 返回一个 dict，就可以把更新合并进 agent state。dict 的键会映射到 state 字段。
+
+```python
+from langchain.agents.middleware import after_model, AgentState
+from langgraph.runtime import Runtime
+from typing import Any
+from typing_extensions import NotRequired
+
+
+class TrackingState(AgentState):
+    model_call_count: NotRequired[int]
+
+
+@after_model(state_schema=TrackingState)
+def increment_after_model(state: TrackingState, runtime: Runtime) -> dict[str, Any] | None:
+    return {"model_call_count": state.get("model_call_count", 0) + 1}
+```
+
+
+
+
+
+### Wrap-style hooks
+
+从 `wrap_model_call` 返回一个带 [`Command`](https://reference.langchain.com/python/langgraph/types/Command) 的 [`ExtendedModelResponse`](https://reference.langchain.com/python/langchain/agents/middleware/types/ExtendedModelResponse)，就可以在 model 调用层注入状态更新：
+
+```python
+from typing import Callable
+from langchain.agents.middleware import (
+    wrap_model_call,
+    ModelRequest,
+    ModelResponse,
+    AgentState,
+    ExtendedModelResponse
+)
+from langgraph.types import Command
+from typing_extensions import NotRequired
+
+class UsageTrackingState(AgentState):
+    """带 token usage 追踪的 agent state。"""
+
+    last_model_call_tokens: NotRequired[int]
+
+
+@wrap_model_call(state_schema=UsageTrackingState)
+def track_usage(
+    request: ModelRequest,
+    handler: Callable[[ModelRequest], ModelResponse],
+) -> ExtendedModelResponse:
+    response = handler(request)
+    return ExtendedModelResponse(
+        model_response=response,
+        command=Command(update={"last_model_call_tokens": 150}),
+    )
+```
+
+
+
+
+
+[`Command`](https://reference.langchain.com/python/langgraph/types/Command) 会沿着 graph 的 reducer 传递，所以更新会正确应用，messages 是追加式的，而不是覆盖已有 state。
+
+#### 组合多个 middleware
+
+当多个 middleware 层都返回 `ExtendedModelResponse` 时，它们的 command 会组合起来：
+
+- **Command 通过 reducer 应用**：每个 `Command` 都会成为一条独立的 state 更新。对于 messages 来说，这意味着它们是追加式的。
+- **冲突时外层优先**：对于没有 reducer 的 state 字段，command 会按 inner-first、outer-last 的顺序应用。最外层 middleware 的值会覆盖冲突键。
+- **重试安全**：如果外层 middleware 实现了可能多次调用 `handler()` 的逻辑（比如重试），那么更早那次调用生成的 command 会被丢弃。
+
+
+
+
+
+```python
+from typing import Annotated, Callable
+
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    AgentState,
+    ExtendedModelResponse,
+    ModelRequest,
+    ModelResponse,
+)
+from langchain.messages import SystemMessage
+from langgraph.types import Command
+from typing_extensions import NotRequired
+
+
+def _last_wins(_a: str, b: str) -> str:
+    """Reducer：最后写入者获胜（外层覆盖内层）。"""
+    return b
+
+
+class CustomMiddlewareState(AgentState):
+    """Agent state：trace_layer 使用 last-wins（外层赢），messages 使用追加式 reducer。"""
+
+    # 非 reducer 字段，采用 last-wins：两个 middleware 都写时，最外层值获胜
+    trace_layer: NotRequired[Annotated[str, _last_wins]]
+
+
+class OuterMiddleware(AgentMiddleware):
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ExtendedModelResponse:
+        response = handler(request)
+        return ExtendedModelResponse(
+            model_response=response,
+            command=Command(update={
+                "trace_layer": "outer",
+                "messages": [SystemMessage(content="[Outer ran]")],
+            }),
+        )
+
+
+class InnerMiddleware(AgentMiddleware):
+    """添加 trace_layer 和 message。外层也会写同样的键；trace_layer 外层赢，messages 采用追加式。"""
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ):
+        response = handler(request)
+        return ExtendedModelResponse(
+            model_response=response,
+            command=Command(update={
+                "trace_layer": "inner",
+                "messages": [SystemMessage(content="[Inner ran]")],
+            }),
+        )
+```
+
+
+
+
+
+## 创建 middleware
+
+你可以通过两种方式创建 middleware：
+
+<CardGroup cols={2}>
+  <Card title="基于装饰器的 middleware" icon="at" href="#decorator-based-middleware">
+    适合单个 hook，简单直接。用装饰器包装单独函数。
+  </Card>
+  <Card title="基于类的 middleware" icon="braces" href="#class-based-middleware">
+    适合更复杂的 middleware，可以包含多个 hook 或配置。
+  </Card>
+</CardGroup>
+
+### 基于装饰器的 middleware
+
+适合单个 hook，简单直接。用装饰器包装单独函数。
+
+**可用装饰器：**
+
+**Node-style:**
+- [`@before_agent`](https://reference.langchain.com/python/langchain/agents/middleware/types/before_agent) - 在 agent 开始前运行（每次调用一次）
+- [`@before_model`](https://reference.langchain.com/python/langchain/agents/middleware/types/before_model) - 在每次 model 调用前运行
+- [`@after_model`](https://reference.langchain.com/python/langchain/agents/middleware/types/after_model) - 在每次 model 响应后运行
+- [`@after_agent`](https://reference.langchain.com/python/langchain/agents/middleware/types/after_agent) - 在 agent 完成后运行（每次调用一次）
+
+**Wrap-style:**
+- [`@wrap_model_call`](https://reference.langchain.com/python/langchain/agents/middleware/types/wrap_model_call) - 用自定义逻辑包裹每次 model 调用
+- [`@wrap_tool_call`](https://reference.langchain.com/python/langchain/agents/middleware/types/wrap_tool_call) - 用自定义逻辑包裹每次 tool 调用
+
+**便捷装饰器：**
+- [`@dynamic_prompt`](https://reference.langchain.com/python/langchain/agents/middleware/types/dynamic_prompt) - 生成动态 system prompt
+
+**示例：**
+
+```python
+from langchain.agents.middleware import (
+    before_model,
+    wrap_model_call,
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+)
+from langchain.agents import create_agent
+from langgraph.runtime import Runtime
+from typing import Any, Callable
+
+
+@before_model
+def log_before_model(state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+    print(f"About to call model with {len(state['messages'])} messages")
+    return None
+
+@wrap_model_call
+def retry_model(
+    request: ModelRequest,
+    handler: Callable[[ModelRequest], ModelResponse],
+) -> ModelResponse:
+    for attempt in range(3):
+        try:
+            return handler(request)
+        except Exception as e:
+            if attempt == 2:
+                raise
+            print(f"Retry {attempt + 1}/3 after error: {e}")
+
+agent = create_agent(
+    model="gpt-6.1-sol",
+    middleware=[log_before_model, retry_model],
+    tools=[...],
+)
+```
+
+**何时使用装饰器：**
+- 只需要一个 hook
+- 没有复杂配置
+- 快速原型开发
+
+### 基于类的 middleware
+
+如果 middleware 需要多个 hook 或配置，类方式会更强大。当你需要为同一个 hook 定义同步和异步实现，或者想把多个 hook 组合进一个 middleware 时，使用类。
+
+
+
+`AgentMiddleware` 子类可以声明两个类属性，agent factory 会在编译时读取它们：
+
+- `state_schema` - 用自定义字段扩展 agent state。见 [Custom state schema](#custom-state-schema)。
+- `tools` - 注册 middleware 自带的额外 tools（例如待办列表 middleware 里的 `write_todos`）。
+
+
+
+
+**示例：**
+
+```python
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+)
+from langgraph.runtime import Runtime
+from typing import Any, Callable
+
+class LoggingMiddleware(AgentMiddleware):
+    def before_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+        print(f"About to call model with {len(state['messages'])} messages")
+        return None
+
+    def after_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+        print(f"Model returned: {state['messages'][-1].text}")
+        return None
+
+    async def abefore_model(
+        self, state: AgentState, runtime: Runtime
+    ) -> dict[str, Any] | None:
+        # Async version of before_model
+        return None
+
+    async def aafter_model(
+        self, state: AgentState, runtime: Runtime
+    ) -> dict[str, Any] | None:
+        # Async version of after_model
+        print(f"Model returned: {state['messages'][-1].text}")
+        return None
+
+
+agent = create_agent(
+    model="gpt-6.1-sol",
+    middleware=[LoggingMiddleware()],
+    tools=[...],
+)
+```
+
+**何时使用类：**
+- 需要为同一个 hook 同时提供同步与异步实现
+- 一个 middleware 需要多个 hook
+- 需要复杂配置（例如可配置阈值、自定义模型）
+- 需要在多个项目中复用，并在初始化时配置
 
 ---
 
