@@ -1,6 +1,6 @@
 ---
 title: 概览
-description: 将 LangGraph 智能体渲染到前端
+description: 将 LangGraph agent 渲染到前端
 ---
 
 构建可以实时可视化 LangGraph 流程的前端。这些模式展示了如何从自定义 `StateGraph` 工作流中渲染多步图执行、每个节点的状态以及流式内容。
